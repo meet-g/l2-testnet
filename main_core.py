@@ -43,6 +43,7 @@ from main import (
     transfer_spot_to_perp,
     test_hyperliquid_connection,
     handle_audit_mode,
+    handle_session_viewer_mode,
 )
 
 
@@ -135,7 +136,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=[
             "live", "test-connection", "testnet", "check-account",
             "transfer-to-perp", "place-order", "cancel-orders",
-            "benchmark", "replay", "train-ml", "collect", "strategies", "audit"
+            "benchmark", "replay", "train-ml", "collect", "strategies", "audit",
+            "sessions", "viewer"
         ],
         default="strategies",
         help="Execution mode (default: strategies)",
@@ -430,6 +432,10 @@ def main():
 
     elif args.mode == "audit":
         handle_audit_mode(cfg, args, console=console)
+        return
+
+    elif args.mode in ("sessions", "viewer"):
+        handle_session_viewer_mode(args)
         return
 
     if args.mode in ("test-connection", "testnet"):

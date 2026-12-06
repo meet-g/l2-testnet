@@ -1970,10 +1970,22 @@ def handle_audit_mode(cfg: AppConfig, args: argparse.Namespace, console: Console
     console.print(f"  - Formatted Report:      [dim]{os.path.join(session_path, 'session_audit_report.md')}[/dim]\n")
 
 
+def handle_session_viewer_mode(args: argparse.Namespace) -> None:
+    """Launches the standalone Previous Sessions web viewer without starting any trading session."""
+    from ui.web_server import run_session_viewer_server
+
+    run_session_viewer_server(
+        host="127.0.0.1",
+        port=int(getattr(args, "port", 8000) or 8000),
+        audit_dir="audits",
+        open_browser=bool(getattr(args, "open_browser", False)),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Builds argument parser for the Hyperliquid L2 Microstructure Alpha Engine."""
     parser = argparse.ArgumentParser(description="Hyperliquid L2 Microstructure Alpha Engine")
-    parser.add_argument("mode", nargs="?", choices=["live", "test-connection", "testnet", "check-account", "transfer-to-perp", "place-order", "cancel-orders", "benchmark", "replay", "train-ml", "collect", "strategies", "audit"], default="strategies", help="Execution mode (default: strategies)")
+    parser.add_argument("mode", nargs="?", choices=["live", "test-connection", "testnet", "check-account", "transfer-to-perp", "place-order", "cancel-orders", "benchmark", "replay", "train-ml", "collect", "strategies", "audit", "sessions", "viewer"], default="strategies", help="Execution mode (default: strategies)")
     parser.add_argument("--strategies-config", type=str, default="strategies.json", help="Path to strategies configuration JSON (default: strategies.json)")
     parser.add_argument("--strategy", type=str, default="", help="Active strategy to use for live execution or audit filter (overrides config)")
     parser.add_argument("--session", type=str, default="", help="Session ID or 'latest' to inspect in audit mode")
@@ -2330,6 +2342,10 @@ def main():
 
     elif args.mode == "audit":
         handle_audit_mode(cfg, args, console=console)
+        return
+
+    elif args.mode in ("sessions", "viewer"):
+        handle_session_viewer_mode(args)
         return
 
     if args.mode in ("test-connection", "testnet"):

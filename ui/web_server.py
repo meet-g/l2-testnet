@@ -6,11 +6,14 @@ throttled 10 Hz rate, offloading rendering completely from the Python asyncio lo
 """
 
 import asyncio
+import calendar
+import csv
 import json
 import logging
 import os
+import re
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,9 +21,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 import uvicorn
 
+from config import canonicalize_coin_symbol
+
 logger = logging.getLogger("web_server")
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 INDEX_HTML = os.path.join(STATIC_DIR, "index.html")
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 class StrategyToggleRequest(BaseModel):
@@ -113,7 +119,586 @@ class TelemetryBroadcaster:
                     self.clients.discard(ws)
 
 
-def create_web_app(runner_ref: Any, broadcaster: TelemetryBroadcaster) -> FastAPI:
+_ALLOWED_EXPORT_FILES: Dict[str, Tuple[str, str]] = {
+    "trades": ("all_trades.csv", "text/csv"),
+    "live_orders": ("live_orders.csv", "text/csv"),
+    "live_fills": ("live_exchange_fills.csv", "text/csv"),
+    "report": ("session_audit_report.md", "text/markdown"),
+}
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    """Safely converts CSV/JSON scalar values (including signed '+1.23') to float."""
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
+def _parse_iso_epoch(iso_str: Optional[str]) -> Optional[int]:
+    """Parses ISO-like timestamp into UTC-aligned epoch seconds for chart plotting."""
+    if not iso_str:
+        return None
+    cleaned = str(iso_str).strip().replace(" ", "T")[:19]
+    if len(cleaned) < 19:
+        return None
+    try:
+        return int(calendar.timegm(time.strptime(cleaned, "%Y-%m-%dT%H:%M:%S")))
+    except (ValueError, TypeError):
+        return None
+
+
+def _canon_coin(coin: Optional[str]) -> str:
+    """Returns canonical asset symbol when non-empty, preserving unknown strings safely."""
+    raw = str(coin or "").strip()
+    if not raw:
+        return ""
+    try:
+        return canonicalize_coin_symbol(raw)
+    except Exception:
+        return raw.upper()
+
+
+def _resolve_audit_dir(runner: Any, override_audit_dir: Optional[str] = None) -> str:
+    """Resolves the audit root directory safely across live runners and test mocks."""
+    if isinstance(override_audit_dir, str) and override_audit_dir.strip():
+        return override_audit_dir.strip()
+    auditor = getattr(runner, "auditor", None) if runner else None
+    auditor_dir = getattr(auditor, "audit_dir", None) if auditor else None
+    if isinstance(auditor_dir, str) and auditor_dir.strip():
+        return auditor_dir.strip()
+    return "audits"
+
+
+def _resolve_session_path(audit_dir: str, session_id: str) -> str:
+    """Validates session_id against path traversal and returns its directory path."""
+    if not session_id or not _SESSION_ID_RE.fullmatch(session_id) or ".." in session_id:
+        raise HTTPException(status_code=400, detail="Invalid session_id")
+
+    base_real = os.path.realpath(audit_dir)
+    target_path = os.path.join(base_real, session_id)
+    target_real = os.path.realpath(target_path)
+    if not target_real.startswith(base_real + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid session path")
+    if not os.path.isdir(target_real):
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+    return target_real
+
+
+def _read_csv_dicts(filepath: str) -> List[Dict[str, str]]:
+    """Reads all rows from a CSV file as dicts, returning empty list if missing or unreadable."""
+    if not os.path.isfile(filepath):
+        return []
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            return list(csv.DictReader(f))
+    except Exception:
+        return []
+
+
+def _has_csv_rows(filepath: str) -> bool:
+    """Checks whether a CSV file has at least one data row beyond its header."""
+    if not os.path.isfile(filepath):
+        return False
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            seen_header = False
+            for line in f:
+                if line.strip():
+                    if seen_header:
+                        return True
+                    seen_header = True
+    except Exception:
+        pass
+    return False
+
+
+def _normalize_and_sort_trades(raw_rows: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    """Normalizes raw CSV trade rows into typed dicts sorted chronologically."""
+    normalized: List[Tuple[int, int, Dict[str, Any]]] = []
+    for idx, row in enumerate(raw_rows):
+        entry_t = row.get("entry_time", "") or ""
+        exit_t = row.get("exit_time", "") or ""
+        entry_ep = _parse_iso_epoch(entry_t)
+        exit_ep = _parse_iso_epoch(exit_t)
+        sort_ep = exit_ep if exit_ep is not None else (entry_ep if entry_ep is not None else 0)
+        item = {
+            "trade_index": idx + 1,
+            "trade_id": row.get("trade_id", "") or f"TRD-{idx + 1:04d}",
+            "strategy": row.get("strategy_name", "") or "Unknown",
+            "coin": row.get("coin", "") or "",
+            "network": row.get("network", "") or "",
+            "is_live": str(row.get("is_live", "")).strip().upper() in ("YES", "TRUE", "1"),
+            "side": (row.get("side", "") or "").upper(),
+            "execution_type": row.get("execution_type", "") or "MAKER",
+            "entry_time": entry_t,
+            "exit_time": exit_t,
+            "entry_epoch": entry_ep,
+            "exit_epoch": exit_ep,
+            "entry_price": _safe_float(row.get("entry_price")),
+            "exit_price": _safe_float(row.get("exit_price")),
+            "size": _safe_float(row.get("size_btc")),
+            "notional_usd": _safe_float(row.get("notional_usd")),
+            "entry_signal": _safe_float(row.get("entry_signal")),
+            "exit_signal": _safe_float(row.get("exit_signal")),
+            "holding_secs": _safe_float(row.get("holding_secs")),
+            "gross_pnl_usd": _safe_float(row.get("gross_pnl_usd")),
+            "entry_fee_usd": _safe_float(row.get("entry_fee_usd")),
+            "exit_fee_usd": _safe_float(row.get("exit_fee_usd")),
+            "total_fees_usd": _safe_float(row.get("total_fees_usd")),
+            "net_pnl_usd": _safe_float(row.get("net_pnl_usd")),
+            "return_bps": _safe_float(row.get("return_bps")),
+            "exit_reason": row.get("exit_reason", "") or "UNKNOWN",
+            "peak_mfe_bps": _safe_float(row.get("peak_mfe_bps")),
+            "trough_mae_bps": _safe_float(row.get("trough_mae_bps")),
+            "order_id": row.get("order_id", "") or "",
+            "notes": row.get("notes", "") or "",
+        }
+        normalized.append((sort_ep, idx, item))
+
+    normalized.sort(key=lambda pair: (pair[0], pair[1]))
+    result = [pair[2] for pair in normalized]
+    for seq, item in enumerate(result, 1):
+        item["trade_index"] = seq
+    return result
+
+
+def _summarize_trades(
+    trades: List[Dict[str, Any]],
+    enabled_strategies: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Aggregates summary KPIs, per-strategy metrics, exit reasons, and monotonic equity curve."""
+    total = len(trades)
+    wins = 0
+    losses = 0
+    gross_win = 0.0
+    gross_loss = 0.0
+    total_gross = 0.0
+    total_fees = 0.0
+    total_net = 0.0
+    total_vol = 0.0
+    total_hold = 0.0
+    total_ret_bps = 0.0
+    best_trade = 0.0
+    worst_trade = 0.0
+
+    cum_equity = 0.0
+    peak_equity = 0.0
+    max_drawdown = 0.0
+
+    equity_curve: List[Dict[str, Any]] = []
+    exit_reasons: Dict[str, Dict[str, Any]] = {}
+    strat_buckets: Dict[str, List[Dict[str, Any]]] = {}
+
+    for s_name in (enabled_strategies or []):
+        strat_buckets.setdefault(s_name, [])
+
+    for i, tr in enumerate(trades):
+        net = tr["net_pnl_usd"]
+        gross = tr["gross_pnl_usd"]
+        fees = tr["total_fees_usd"]
+        vol = tr["size"]
+        hold = tr["holding_secs"]
+        ret_bps = tr["return_bps"]
+
+        if net > 0:
+            wins += 1
+            gross_win += net
+        elif net < 0:
+            losses += 1
+            gross_loss += abs(net)
+
+        total_gross += gross
+        total_fees += fees
+        total_net += net
+        total_vol += vol
+        total_hold += hold
+        total_ret_bps += ret_bps
+
+        if i == 0:
+            best_trade = net
+            worst_trade = net
+        else:
+            if net > best_trade:
+                best_trade = net
+            if net < worst_trade:
+                worst_trade = net
+
+        cum_equity += net
+        if cum_equity > peak_equity:
+            peak_equity = cum_equity
+        dd = peak_equity - cum_equity
+        if dd > max_drawdown:
+            max_drawdown = dd
+
+        t_epoch = tr.get("exit_epoch") or tr.get("entry_epoch")
+        if t_epoch is not None:
+            # Coalesce multiple trades closing within the same second so LightweightCharts stays strictly ascending
+            if equity_curve and equity_curve[-1]["time"] == t_epoch:
+                equity_curve[-1]["value"] = round(cum_equity, 2)
+                equity_curve[-1]["trades"] += 1
+            else:
+                equity_curve.append({"time": t_epoch, "value": round(cum_equity, 2), "trades": 1})
+
+        reason = tr.get("exit_reason") or "UNKNOWN"
+        rb = exit_reasons.setdefault(reason, {"count": 0, "net_pnl_usd": 0.0})
+        rb["count"] += 1
+        rb["net_pnl_usd"] = round(rb["net_pnl_usd"] + net, 2)
+
+        strat_buckets.setdefault(tr["strategy"], []).append(tr)
+
+    pf = (gross_win / gross_loss) if gross_loss > 0 else (99.9 if gross_win > 0 else 0.0)
+    summary = {
+        "total_trades": total,
+        "winning_trades": wins,
+        "losing_trades": losses,
+        "win_rate_pct": round((wins / total) * 100.0, 1) if total > 0 else 0.0,
+        "gross_pnl_usd": round(total_gross, 2),
+        "total_fees_usd": round(total_fees, 4),
+        "net_pnl_usd": round(total_net, 2),
+        "profit_factor": round(pf, 2),
+        "total_volume_btc": round(total_vol, 4),
+        "avg_hold_secs": round(total_hold / total, 1) if total > 0 else 0.0,
+        "avg_return_bps": round(total_ret_bps / total, 2) if total > 0 else 0.0,
+        "max_drawdown_usd": round(max_drawdown, 2),
+        "best_trade_usd": round(best_trade, 2) if total > 0 else 0.0,
+        "worst_trade_usd": round(worst_trade, 2) if total > 0 else 0.0,
+    }
+
+    strategies: Dict[str, Dict[str, Any]] = {}
+    for s_name, s_rows in strat_buckets.items():
+        s_n = len(s_rows)
+        s_wins = sum(1 for r in s_rows if r["net_pnl_usd"] > 0)
+        s_losses = sum(1 for r in s_rows if r["net_pnl_usd"] < 0)
+        s_gwin = sum(r["net_pnl_usd"] for r in s_rows if r["net_pnl_usd"] > 0)
+        s_gloss = abs(sum(r["net_pnl_usd"] for r in s_rows if r["net_pnl_usd"] < 0))
+        s_pf = (s_gwin / s_gloss) if s_gloss > 0 else (99.9 if s_gwin > 0 else 0.0)
+        s_gross = sum(r["gross_pnl_usd"] for r in s_rows)
+        s_fees = sum(r["total_fees_usd"] for r in s_rows)
+        s_net = sum(r["net_pnl_usd"] for r in s_rows)
+        s_vol = sum(r["size"] for r in s_rows)
+        s_hold = sum(r["holding_secs"] for r in s_rows)
+        s_ret = sum(r["return_bps"] for r in s_rows)
+
+        s_cum = 0.0
+        s_peak = 0.0
+        s_mdd = 0.0
+        for r in s_rows:
+            s_cum += r["net_pnl_usd"]
+            if s_cum > s_peak:
+                s_peak = s_cum
+            s_dd = s_peak - s_cum
+            if s_dd > s_mdd:
+                s_mdd = s_dd
+
+        strategies[s_name] = {
+            "trades": s_n,
+            "wins": s_wins,
+            "losses": s_losses,
+            "win_rate_pct": round((s_wins / s_n) * 100.0, 1) if s_n > 0 else 0.0,
+            "gross_pnl_usd": round(s_gross, 2),
+            "total_fees_usd": round(s_fees, 4),
+            "net_pnl_usd": round(s_net, 2),
+            "profit_factor": round(s_pf, 2),
+            "avg_trade_pnl": round(s_net / s_n, 4) if s_n > 0 else 0.0,
+            "avg_return_bps": round(s_ret / s_n, 2) if s_n > 0 else 0.0,
+            "avg_hold_secs": round(s_hold / s_n, 1) if s_n > 0 else 0.0,
+            "max_drawdown_usd": round(s_mdd, 2),
+            "total_volume_btc": round(s_vol, 4),
+        }
+
+    return {
+        "summary": summary,
+        "strategies": strategies,
+        "exit_reasons": exit_reasons,
+        "equity_curve": equity_curve,
+    }
+
+
+def _build_session_overview(
+    entry_name: str,
+    session_path: str,
+    current_session_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Builds a lightweight overview dict for a single audit session directory without mutating disk."""
+    manifest_file = os.path.join(session_path, "session_manifest.json")
+    master_csv = os.path.join(session_path, "all_trades.csv")
+    live_orders_csv = os.path.join(session_path, "live_orders.csv")
+    report_file = os.path.join(session_path, "session_audit_report.md")
+
+    has_manifest = os.path.isfile(manifest_file)
+    has_csv = os.path.isfile(master_csv)
+    if not entry_name.startswith("session_") and not has_manifest and not has_csv:
+        return None
+
+    manifest: Dict[str, Any] = {}
+    if has_manifest:
+        try:
+            with open(manifest_file, "r", encoding="utf-8") as f:
+                manifest = json.load(f) or {}
+        except Exception:
+            manifest = {}
+
+    summary = dict(manifest.get("session_summary", {}) or {})
+    status = manifest.get("status") or ("CLOSED" if has_csv else "UNKNOWN")
+    is_live = bool(manifest.get("is_live_mode", False))
+    start_iso = manifest.get("start_time_iso") or ""
+    end_iso = manifest.get("end_time_iso") or ""
+    duration_secs = _safe_float(manifest.get("duration_secs"), 0.0)
+    coin = manifest.get("coin") or ""
+    network = manifest.get("network") or ""
+    enabled_strats = list(manifest.get("enabled_strategies") or [])
+    manifest_strats = dict(manifest.get("strategies") or {})
+
+    # Recompute live/fallback stats from CSV only when manifest is missing, still RUNNING, or reports 0 trades
+    needs_csv_scan = has_csv and (not manifest or status != "CLOSED" or int(summary.get("total_trades", 0) or 0) == 0)
+    if needs_csv_scan:
+        raw_rows = _read_csv_dicts(master_csv)
+        if raw_rows:
+            norm_trades = _normalize_and_sort_trades(raw_rows)
+            agg = _summarize_trades(norm_trades, enabled_strategies=enabled_strats)
+            summary = agg["summary"]
+            manifest_strats = agg["strategies"]
+            if not coin:
+                coin = norm_trades[0].get("coin") or "BTC"
+            if not network:
+                network = norm_trades[0].get("network") or "Testnet"
+            if not is_live:
+                is_live = any(t["is_live"] for t in norm_trades)
+            if not start_iso:
+                start_iso = norm_trades[0].get("entry_time") or ""
+            last_exit = norm_trades[-1].get("exit_time") or norm_trades[-1].get("entry_time") or ""
+            if last_exit and last_exit > end_iso:
+                end_iso = last_exit
+            t0 = _parse_iso_epoch(start_iso)
+            t1 = _parse_iso_epoch(end_iso)
+            if t0 is not None and t1 is not None and t1 >= t0:
+                duration_secs = max(duration_secs, float(t1 - t0))
+            if not enabled_strats:
+                enabled_strats = list(manifest_strats.keys())
+            if not manifest:
+                status = "CLOSED"
+        elif not manifest:
+            return None
+
+    if not enabled_strats and manifest_strats:
+        enabled_strats = list(manifest_strats.keys())
+    if not start_iso and entry_name.startswith("session_"):
+        raw_tag = entry_name[len("session_"):]
+        if len(raw_tag) >= 15 and raw_tag[8] == "_":
+            start_iso = f"{raw_tag[0:4]}-{raw_tag[4:6]}-{raw_tag[6:8]}T{raw_tag[9:11]}:{raw_tag[11:13]}:{raw_tag[13:15]}"
+
+    has_live_orders = _has_csv_rows(live_orders_csv)
+    total_trades = int(summary.get("total_trades", 0) or 0)
+
+    return {
+        "session_id": manifest.get("session_id") or entry_name,
+        "status": status,
+        "coin": coin or "BTC",
+        "network": network or "Testnet",
+        "is_live_mode": is_live,
+        "is_current_session": bool(current_session_id and (manifest.get("session_id") or entry_name) == current_session_id),
+        "start_time_iso": start_iso,
+        "end_time_iso": end_iso,
+        "duration_secs": round(duration_secs, 1),
+        "enabled_strategies": enabled_strats,
+        "total_trades": total_trades,
+        "winning_trades": int(summary.get("winning_trades", 0) or 0),
+        "losing_trades": int(summary.get("losing_trades", 0) or 0),
+        "win_rate_pct": round(_safe_float(summary.get("win_rate_pct")), 1),
+        "gross_pnl_usd": round(_safe_float(summary.get("gross_pnl_usd")), 2),
+        "total_fees_usd": round(_safe_float(summary.get("total_fees_usd")), 4),
+        "net_pnl_usd": round(_safe_float(summary.get("net_pnl_usd")), 2),
+        "profit_factor": round(_safe_float(summary.get("profit_factor")), 2),
+        "total_volume_btc": round(_safe_float(summary.get("total_volume_btc")), 4),
+        "has_live_orders": has_live_orders,
+        "has_report": os.path.isfile(report_file),
+        "has_reconciliation": bool(manifest.get("live_exchange_reconciliation")),
+    }
+
+
+def _list_sessions_sync(
+    audit_dir: str,
+    coin: Optional[str] = None,
+    include_empty: bool = False,
+    limit: int = 100,
+    search: Optional[str] = None,
+    current_session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Scans audit_dir and returns sorted session overviews and discovered coins."""
+    if not os.path.isdir(audit_dir):
+        return {"sessions": [], "total_matching": 0, "available_coins": []}
+
+    overviews: List[Dict[str, Any]] = []
+    with os.scandir(audit_dir) as it:
+        for entry in it:
+            if not entry.is_dir():
+                continue
+            ov = _build_session_overview(entry.name, entry.path, current_session_id=current_session_id)
+            if ov is None:
+                continue
+            if not include_empty and ov["total_trades"] == 0 and not ov["is_live_mode"] and not ov["has_live_orders"]:
+                continue
+            overviews.append(ov)
+
+    available_coins = sorted({ov["coin"] for ov in overviews if ov.get("coin")})
+
+    if coin and coin.strip().lower() not in ("", "all"):
+        coin_raw = coin.strip().upper()
+        coin_canon = _canon_coin(coin).upper()
+        overviews = [
+            ov for ov in overviews
+            if ov["coin"].upper() == coin_raw or _canon_coin(ov["coin"]).upper() == coin_canon
+        ]
+
+    if search and search.strip():
+        q = search.strip().lower()
+        overviews = [
+            ov for ov in overviews
+            if (
+                q in ov["session_id"].lower()
+                or q in ov["coin"].lower()
+                or q in ov["network"].lower()
+                or any(q in s.lower() for s in ov["enabled_strategies"])
+            )
+        ]
+
+    overviews.sort(key=lambda s: (s.get("start_time_iso") or "", s.get("session_id") or ""), reverse=True)
+    total_matching = len(overviews)
+    capped_limit = max(1, min(500, int(limit))) if limit else 100
+    return {
+        "sessions": overviews[:capped_limit],
+        "total_matching": total_matching,
+        "available_coins": available_coins,
+    }
+
+
+def _load_session_detail_sync(
+    audit_dir: str,
+    session_id: str,
+    strategy: Optional[str] = None,
+    limit: int = 5000,
+    offset: int = 0,
+    current_session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Loads full historical telemetry, strategy metrics, equity curve, and trades for a session."""
+    session_path = _resolve_session_path(audit_dir, session_id)
+    manifest_file = os.path.join(session_path, "session_manifest.json")
+    master_csv = os.path.join(session_path, "all_trades.csv")
+    live_orders_csv = os.path.join(session_path, "live_orders.csv")
+    live_fills_csv = os.path.join(session_path, "live_exchange_fills.csv")
+    report_file = os.path.join(session_path, "session_audit_report.md")
+
+    manifest: Dict[str, Any] = {}
+    if os.path.isfile(manifest_file):
+        try:
+            with open(manifest_file, "r", encoding="utf-8") as f:
+                manifest = json.load(f) or {}
+        except Exception:
+            manifest = {}
+
+    raw_trades = _read_csv_dicts(master_csv)
+    all_trades = _normalize_and_sort_trades(raw_trades)
+    enabled_strats = list(manifest.get("enabled_strategies") or [])
+
+    if all_trades:
+        full_agg = _summarize_trades(all_trades, enabled_strategies=enabled_strats)
+        summary = full_agg["summary"]
+        strategies_map = full_agg["strategies"]
+        exit_reasons = full_agg["exit_reasons"]
+        full_equity_curve = full_agg["equity_curve"]
+    else:
+        summary = dict(manifest.get("session_summary") or {
+            "total_trades": 0, "winning_trades": 0, "losing_trades": 0,
+            "win_rate_pct": 0.0, "gross_pnl_usd": 0.0, "total_fees_usd": 0.0,
+            "net_pnl_usd": 0.0, "profit_factor": 0.0, "total_volume_btc": 0.0,
+            "avg_hold_secs": 0.0, "avg_return_bps": 0.0, "max_drawdown_usd": 0.0,
+            "best_trade_usd": 0.0, "worst_trade_usd": 0.0,
+        })
+        strategies_map = dict(manifest.get("strategies") or {})
+        exit_reasons = {}
+        full_equity_curve = []
+
+    strategy_filter = strategy.strip() if (strategy and strategy.strip() and strategy.strip().lower() != "all") else None
+    if strategy_filter:
+        filtered_trades = [t for t in all_trades if t["strategy"] == strategy_filter]
+        filt_agg = _summarize_trades(filtered_trades)
+        active_equity_curve = filt_agg["equity_curve"]
+        filtered_summary = filt_agg["summary"]
+        filtered_exit_reasons = filt_agg["exit_reasons"]
+    else:
+        filtered_trades = all_trades
+        active_equity_curve = full_equity_curve
+        filtered_summary = summary
+        filtered_exit_reasons = exit_reasons
+
+    # Present newest trades first in the table while preserving chronological equity curve
+    ordered_trades = list(reversed(filtered_trades))
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, min(10000, int(limit))) if limit > 0 else len(ordered_trades)
+    paged_trades = ordered_trades[safe_offset:safe_offset + safe_limit]
+
+    live_orders_raw = _read_csv_dicts(live_orders_csv)
+    live_fills_raw = _read_csv_dicts(live_fills_csv)
+
+    start_iso = manifest.get("start_time_iso") or (all_trades[0]["entry_time"] if all_trades else "")
+    end_iso = manifest.get("end_time_iso") or ""
+    if all_trades:
+        last_t = all_trades[-1]["exit_time"] or all_trades[-1]["entry_time"] or ""
+        if last_t > end_iso:
+            end_iso = last_t
+    duration_secs = _safe_float(manifest.get("duration_secs"), 0.0)
+    t0 = _parse_iso_epoch(start_iso)
+    t1 = _parse_iso_epoch(end_iso)
+    if t0 is not None and t1 is not None and t1 >= t0:
+        duration_secs = max(duration_secs, float(t1 - t0))
+
+    coin = manifest.get("coin") or (all_trades[0]["coin"] if all_trades and all_trades[0]["coin"] else "BTC")
+    network = manifest.get("network") or (all_trades[0]["network"] if all_trades and all_trades[0]["network"] else "Testnet")
+    is_live = bool(manifest.get("is_live_mode", False) or any(t["is_live"] for t in all_trades))
+
+    return {
+        "session_id": manifest.get("session_id") or session_id,
+        "status": manifest.get("status") or ("CLOSED" if all_trades else "UNKNOWN"),
+        "coin": coin,
+        "network": network,
+        "is_live_mode": is_live,
+        "is_current_session": bool(current_session_id and (manifest.get("session_id") or session_id) == current_session_id),
+        "start_time_iso": start_iso,
+        "end_time_iso": end_iso,
+        "duration_secs": round(duration_secs, 1),
+        "enabled_strategies": enabled_strats or list(strategies_map.keys()),
+        "summary": summary,
+        "filtered_summary": filtered_summary,
+        "strategy_filter": strategy_filter,
+        "strategies": strategies_map,
+        "exit_reasons": filtered_exit_reasons,
+        "equity_curve": active_equity_curve,
+        "trades": paged_trades,
+        "total_filtered_trades": len(ordered_trades),
+        "truncated": (safe_offset + len(paged_trades)) < len(ordered_trades),
+        "live_orders": list(reversed(live_orders_raw[-1000:])),
+        "live_orders_total": len(live_orders_raw),
+        "live_fills": list(reversed(live_fills_raw[-1000:])),
+        "live_fills_total": len(live_fills_raw),
+        "live_exchange_reconciliation": manifest.get("live_exchange_reconciliation"),
+        "files": {
+            "has_trades_csv": os.path.isfile(master_csv),
+            "has_live_orders_csv": bool(live_orders_raw),
+            "has_live_fills_csv": bool(live_fills_raw),
+            "has_report": os.path.isfile(report_file),
+        },
+    }
+
+
+def create_web_app(
+    runner_ref: Any,
+    broadcaster: TelemetryBroadcaster,
+    audit_dir: Optional[str] = None,
+    viewer_only: bool = False,
+) -> FastAPI:
     """Creates the FastAPI application wired to the runner instance."""
     app = FastAPI(title="Hyperliquid L2 Microstructure Alpha Dashboard", docs_url=None, redoc_url=None)
 
@@ -138,9 +723,21 @@ def create_web_app(runner_ref: Any, broadcaster: TelemetryBroadcaster) -> FastAP
     async def get_status():
         runner = runner_ref()
         if not runner:
+            if viewer_only:
+                return {
+                    "viewer_only": True,
+                    "coin": None,
+                    "network": "ARCHIVE",
+                    "is_running": False,
+                    "live_mode": False,
+                    "record_data": False,
+                    "audit_dir": _resolve_audit_dir(None, override_audit_dir=audit_dir),
+                    "client_connections": len(broadcaster.clients),
+                }
             raise HTTPException(status_code=503, detail="Engine runner unavailable")
-        
+
         return {
+            "viewer_only": False,
             "coin": runner.config.market.coin,
             "network": runner.config.hyperliquid.network_name,
             "is_running": runner.is_running,
@@ -446,6 +1043,83 @@ def create_web_app(runner_ref: Any, broadcaster: TelemetryBroadcaster) -> FastAP
 
         return {"status": "ok", "order_size": new_size, "order_size_btc": new_size}
 
+    def _current_session_context() -> Tuple[str, Optional[str], Optional[str]]:
+        runner = runner_ref()
+        resolved_dir = _resolve_audit_dir(runner, override_audit_dir=audit_dir)
+        auditor = getattr(runner, "auditor", None) if runner else None
+        raw_sid = getattr(auditor, "session_id", None) if auditor else None
+        curr_sid = raw_sid if isinstance(raw_sid, str) and raw_sid else None
+        market = getattr(getattr(runner, "config", None), "market", None) if runner else None
+        raw_coin = getattr(market, "coin", None) if market else None
+        curr_coin = raw_coin if isinstance(raw_coin, str) and raw_coin else None
+        return resolved_dir, curr_sid, curr_coin
+
+    @app.get("/api/sessions")
+    async def list_sessions(
+        coin: Optional[str] = None,
+        include_empty: bool = False,
+        limit: int = 100,
+        search: Optional[str] = None,
+    ):
+        resolved_dir, curr_sid, curr_coin = _current_session_context()
+        result = await asyncio.to_thread(
+            _list_sessions_sync,
+            resolved_dir,
+            coin=coin,
+            include_empty=include_empty,
+            limit=limit,
+            search=search,
+            current_session_id=curr_sid,
+        )
+        result["current_session_id"] = curr_sid
+        result["current_coin"] = curr_coin
+        return result
+
+    @app.get("/api/sessions/{session_id}")
+    async def get_session_detail(
+        session_id: str,
+        strategy: Optional[str] = None,
+        limit: int = 5000,
+        offset: int = 0,
+    ):
+        resolved_dir, curr_sid, _ = _current_session_context()
+        return await asyncio.to_thread(
+            _load_session_detail_sync,
+            resolved_dir,
+            session_id,
+            strategy=strategy,
+            limit=limit,
+            offset=offset,
+            current_session_id=curr_sid,
+        )
+
+    @app.get("/api/sessions/{session_id}/report")
+    async def get_session_report(session_id: str):
+        resolved_dir, _, _ = _current_session_context()
+
+        def _read_report() -> Dict[str, Any]:
+            session_path = _resolve_session_path(resolved_dir, session_id)
+            report_file = os.path.join(session_path, "session_audit_report.md")
+            if not os.path.isfile(report_file):
+                raise HTTPException(status_code=404, detail="Audit report not yet generated for this session")
+            with open(report_file, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+            return {"session_id": session_id, "markdown": content}
+
+        return await asyncio.to_thread(_read_report)
+
+    @app.get("/api/sessions/{session_id}/export")
+    async def export_session_file(session_id: str, kind: str = "trades"):
+        if kind not in _ALLOWED_EXPORT_FILES:
+            raise HTTPException(status_code=400, detail=f"Invalid export kind '{kind}'")
+        filename, media_type = _ALLOWED_EXPORT_FILES[kind]
+        resolved_dir, _, _ = _current_session_context()
+        session_path = await asyncio.to_thread(_resolve_session_path, resolved_dir, session_id)
+        target_file = os.path.join(session_path, filename)
+        if not os.path.isfile(target_file):
+            raise HTTPException(status_code=404, detail=f"Artifact '{filename}' not found for session '{session_id}'")
+        return FileResponse(target_file, media_type=media_type, filename=f"{session_id}_{filename}")
+
     @app.websocket("/ws/telemetry")
     async def websocket_telemetry_endpoint(ws: WebSocket):
         await broadcaster.connect(ws)
@@ -482,12 +1156,20 @@ class NonInterferingServer(uvicorn.Server):
 class DashboardWebServer:
     """Wrapper that manages Uvicorn lifecycle inside the runner's asyncio loop."""
 
-    def __init__(self, runner: Any, host: str = "127.0.0.1", port: int = 8000, target_fps: float = 10.0):
+    def __init__(
+        self,
+        runner: Any,
+        host: str = "127.0.0.1",
+        port: int = 8000,
+        target_fps: float = 10.0,
+        audit_dir: Optional[str] = None,
+    ):
         self.runner = runner
         self.host = host
         self.port = port
+        self.audit_dir = audit_dir
         self.broadcaster = TelemetryBroadcaster(target_fps=target_fps)
-        self.app = create_web_app(lambda: self.runner, self.broadcaster)
+        self.app = create_web_app(lambda: self.runner, self.broadcaster, audit_dir=audit_dir)
         self.server: Optional[uvicorn.Server] = None
         self.server_task: Optional[asyncio.Task] = None
 
@@ -882,3 +1564,84 @@ class DashboardWebServer:
         }
 
         await self.broadcaster.broadcast_snapshot(snapshot)
+
+
+def create_viewer_app(audit_dir: str = "audits") -> FastAPI:
+    """Creates a standalone FastAPI app serving only the Previous Sessions Viewer without starting any trading runner."""
+    return create_web_app(
+        runner_ref=lambda: None,
+        broadcaster=TelemetryBroadcaster(target_fps=10.0),
+        audit_dir=audit_dir,
+        viewer_only=True,
+    )
+
+
+def run_session_viewer_server(
+    host: str = "127.0.0.1",
+    port: int = 8050,
+    audit_dir: str = "audits",
+    open_browser: bool = True,
+) -> None:
+    """Launches the standalone Previous Sessions Viewer web server with zero exchange or trading engine startup."""
+    import threading
+    import webbrowser
+
+    resolved_dir = os.path.abspath(audit_dir)
+    app = create_viewer_app(audit_dir=audit_dir)
+    display_host = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
+    url = f"http://{display_host}:{port}"
+
+    print(f"\nHyperliquid L2 Engine — Standalone Session Viewer")
+    print(f"  Audit Directory : {resolved_dir}")
+    print(f"  Dashboard URL   : {url}")
+    print(f"  Press Ctrl+C to stop.\n")
+
+    timer: Optional[threading.Timer] = None
+    if open_browser:
+        timer = threading.Timer(0.6, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
+
+    try:
+        uvicorn.run(
+            app,
+            host=host,
+            port=port,
+            log_level="warning",
+            access_log=False,
+        )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if timer is not None:
+            timer.cancel()
+
+
+def build_viewer_parser():
+    """Builds CLI argument parser for the standalone Previous Sessions Viewer."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Hyperliquid L2 Microstructure Alpha Engine — Standalone Session Viewer"
+    )
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8050, help="Web UI port (default: 8050)")
+    parser.add_argument("--audit-dir", type=str, default="audits", help="Audit sessions directory (default: audits)")
+    parser.add_argument("--open-browser", dest="open_browser", action="store_true", default=True, help="Open browser automatically (default: enabled)")
+    parser.add_argument("--no-browser", dest="open_browser", action="store_false", help="Do not open browser automatically")
+    return parser
+
+
+def main_viewer() -> None:
+    """CLI entrypoint for standalone Previous Sessions Viewer."""
+    args = build_viewer_parser().parse_args()
+    run_session_viewer_server(
+        host=args.host,
+        port=args.port,
+        audit_dir=args.audit_dir,
+        open_browser=args.open_browser,
+    )
+
+
+if __name__ == "__main__":
+    main_viewer()

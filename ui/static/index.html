@@ -87,7 +87,7 @@
     </div>
 
     <!-- Live Telemetry Quick Pills -->
-    <div class="hidden lg:flex items-center space-x-4 text-xs font-mono">
+    <div id="nav-live-telemetry-pills" class="hidden lg:flex items-center space-x-4 text-xs font-mono">
       <div><span class="text-slate-400">Mid:</span> <span id="nav-mid" class="text-white font-bold">$0.00</span></div>
       <div><span class="text-slate-400">Sprd:</span> <span id="nav-spread" class="text-yellow-400">0.00b</span></div>
       <div><span class="text-slate-400">CVD:</span> <span id="nav-cvd" class="text-slate-300">0.00</span></div>
@@ -97,6 +97,16 @@
 
     <!-- Actions & Connection Status -->
     <div class="flex items-center space-x-3">
+      <div class="flex items-center bg-dark-bg/90 border border-dark-border rounded-md p-0.5 text-xs font-mono">
+        <button id="tab-btn-live" onclick="switchDashboardView('live')"
+                class="px-2.5 py-1 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 font-semibold transition-all">
+          Live Monitor
+        </button>
+        <button id="tab-btn-history" onclick="switchDashboardView('history')"
+                class="px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 border border-transparent transition-all">
+          Previous Sessions
+        </button>
+      </div>
       <div id="ws-status" class="flex items-center space-x-1.5 text-xs font-medium text-emerald-400 bg-emerald-950/40 border border-emerald-900/60 px-2 py-1 rounded">
         <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
         <span>Connected</span>
@@ -107,8 +117,8 @@
     </div>
   </header>
 
-  <!-- Main Content Layout -->
-  <main class="flex-1 p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-12 gap-3 max-w-[1920px] mx-auto w-full">
+  <!-- Main Content Layout (Live Monitor) -->
+  <main id="main-live-view" class="flex-1 p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-12 gap-3 max-w-[1920px] mx-auto w-full">
 
     <!-- LEFT COLUMN: Charts & Alpha Radar (8 cols) -->
     <section class="lg:col-span-8 flex flex-col space-y-3">
@@ -395,6 +405,379 @@
 
   </main>
 
+  <!-- Previous Sessions Viewer Workspace -->
+  <section id="view-history" class="hidden flex-1 p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-12 gap-3 max-w-[1920px] mx-auto w-full">
+
+    <!-- LEFT SIDEBAR: Session Archive Browser -->
+    <aside class="lg:col-span-4 xl:col-span-3 flex flex-col space-y-3">
+      <div class="bg-dark-card border border-dark-border rounded-lg p-3 shadow-lg flex flex-col h-full">
+        <div class="flex items-center justify-between mb-2.5">
+          <div class="flex items-center space-x-2">
+            <h2 class="text-xs uppercase tracking-wider font-semibold text-slate-300">Session Archive</h2>
+            <span id="history-count-badge" class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-cyan-950 text-cyan-300 border border-cyan-800">0</span>
+          </div>
+          <button onclick="loadSessionList(true)"
+                  class="px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-mono text-cyan-300 transition-colors">
+            ↻ Refresh
+          </button>
+        </div>
+
+        <!-- Filters -->
+        <div class="flex flex-col space-y-2 mb-2.5 pb-2.5 border-b border-dark-border/80">
+          <input id="history-search-input" type="text" placeholder="Search session ID or strategy..."
+                 oninput="onHistoryFilterChanged()"
+                 class="w-full bg-dark-bg border border-dark-border rounded px-2.5 py-1.5 text-xs font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-600" />
+
+          <div class="grid grid-cols-2 gap-2">
+            <select id="history-coin-filter" onchange="loadSessionList(false)"
+                    class="bg-dark-bg border border-dark-border rounded px-2 py-1.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-600">
+              <option value="all">All Coins</option>
+            </select>
+            <select id="history-mode-filter" onchange="renderHistorySessionList()"
+                    class="bg-dark-bg border border-dark-border rounded px-2 py-1.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-600">
+              <option value="all">All Runs</option>
+              <option value="live">Live Only</option>
+              <option value="paper">Paper Only</option>
+              <option value="closed">Closed Only</option>
+              <option value="running">Running Only</option>
+            </select>
+          </div>
+
+          <label class="flex items-center space-x-2 text-[11px] font-mono text-slate-400 cursor-pointer select-none">
+            <input id="history-include-empty" type="checkbox" onchange="loadSessionList(false)"
+                   class="rounded bg-dark-bg border-slate-700 text-cyan-500 focus:ring-0" />
+            <span>Include 0-trade sessions</span>
+          </label>
+        </div>
+
+        <!-- Session Cards List -->
+        <div id="history-sessions-list" class="flex flex-col space-y-2 max-h-[calc(100vh-250px)] overflow-y-auto pr-1">
+          <div class="text-center text-slate-500 py-8 text-xs font-mono">Click Refresh or switch to view sessions...</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- RIGHT WORKSPACE: Selected Session Detail -->
+    <div class="lg:col-span-8 xl:col-span-9 flex flex-col space-y-3">
+
+      <!-- Empty / Placeholder State -->
+      <div id="history-empty-state" class="bg-dark-card border border-dark-border rounded-lg p-10 text-center shadow-lg">
+        <div class="text-slate-300 font-semibold text-sm mb-1">Select a Previous Session</div>
+        <div class="text-slate-500 text-xs font-mono">Choose any recorded or active session on the left to inspect its equity curve, strategy breakdown, and executed trades.</div>
+      </div>
+
+      <!-- Loaded Session Content -->
+      <div id="history-detail-content" class="hidden flex flex-col space-y-3">
+
+        <!-- Session Header & Exports -->
+        <div class="bg-dark-card border border-dark-border rounded-lg p-3 shadow-lg">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-2.5 border-b border-dark-border/70">
+            <div class="flex flex-wrap items-center gap-2">
+              <span id="history-detail-id" class="font-mono font-bold text-sm text-cyan-300">--</span>
+              <span id="history-detail-coin" class="px-2 py-0.5 text-[11px] font-mono font-bold rounded bg-slate-800 text-yellow-400 border border-slate-700">--</span>
+              <span id="history-detail-network" class="px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-cyan-950 text-cyan-300 border border-cyan-800">--</span>
+              <span id="history-detail-mode" class="px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-purple-950 text-purple-300 border border-purple-800">PAPER</span>
+              <span id="history-detail-status" class="px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 border border-slate-700">CLOSED</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+              <button id="history-btn-view-report" onclick="openHistoryReportModal()"
+                      class="hidden px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 transition-colors">
+                📄 View Report
+              </button>
+              <a id="history-btn-export-trades" href="#" target="_blank"
+                 class="hidden px-2.5 py-1 rounded bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-800 text-cyan-300 transition-colors">
+                ↓ Trades CSV
+              </a>
+              <a id="history-btn-export-orders" href="#" target="_blank"
+                 class="hidden px-2.5 py-1 rounded bg-amber-950/70 hover:bg-amber-900/70 border border-amber-800 text-amber-300 transition-colors">
+                ↓ Live Orders
+              </a>
+              <a id="history-btn-export-report" href="#" target="_blank"
+                 class="hidden px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 transition-colors">
+                ↓ Report .md
+              </a>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs font-mono text-slate-400">
+            <div>
+              <span>Window:</span>
+              <span id="history-detail-window" class="text-slate-200">--</span>
+            </div>
+            <div>
+              <span>Duration:</span>
+              <span id="history-detail-duration" class="text-cyan-300 font-semibold">--</span>
+            </div>
+          </div>
+
+          <!-- Exchange Reconciliation Banner (Live Sessions) -->
+          <div id="history-reconcile-banner" class="hidden mt-2.5 p-2.5 rounded bg-emerald-950/30 border border-emerald-800/70 text-xs font-mono grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div><span class="text-slate-400 block text-[10px]">ON-CHAIN FILLS</span><span id="history-rec-fills" class="text-slate-200 font-bold">--</span></div>
+            <div><span class="text-slate-400 block text-[10px]">REAL VOLUME</span><span id="history-rec-vol" class="text-slate-200 font-bold">--</span></div>
+            <div><span class="text-slate-400 block text-[10px]">REAL CLOSED PNL</span><span id="history-rec-closed" class="text-slate-200 font-bold">--</span></div>
+            <div><span class="text-slate-400 block text-[10px]">EXCHANGE FEES</span><span id="history-rec-fees" class="text-slate-200 font-bold">--</span></div>
+            <div><span class="text-slate-400 block text-[10px]">REAL NET PNL</span><span id="history-rec-net" class="font-bold">--</span></div>
+          </div>
+
+          <!-- KPI Summary Strip -->
+          <div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2 mt-3 text-xs font-mono">
+            <div class="bg-dark-bg/80 border border-dark-border/80 rounded p-2">
+              <div class="text-[10px] text-slate-400 uppercase">Net PnL</div>
+              <div id="history-kpi-net" class="text-sm font-bold text-slate-200 mt-0.5">$0.00</div>
+            </div>
+            <div class="bg-dark-bg/80 border border-dark-border/80 rounded p-2">
+              <div class="text-[10px] text-slate-400 uppercase">Gross PnL</div>
+              <div id="history-kpi-gross" class="text-sm font-bold text-slate-200 mt-0.5">$0.00</div>
+            </div>
+            <div class="bg-dark-bg/80 border border-dark-border/80 rounded p-2">
+              <div class="text-[10px] text-slate-400 uppercase">Total Fees</div>
+              <div id="history-kpi-fees" class="text-sm font-bold text-amber-300 mt-0.5">$0.00</div>
+            </div>
+            <div class="bg-dark-bg/80 border border-dark-border/80 rounded p-2">
+              <div class="text-[10px] text-slate-400 uppercase">Trades</div>
+              <div id="history-kpi-trades" class="text-sm font-bold text-slate-200 mt-0.5">0</div>
+            </div>
+            <div class="bg-dark-bg/80 border border-dark-border/80 rounded p-2">
+              <div class="text-[10px] text-slate-400 uppercase">Win Rate</div>
+              <div id="history-kpi-winrate" class="text-sm font-bold text-emerald-400 mt-0.5">0.0%</div>
+            </div>
+            <div class="bg-dark-bg/80 border border-dark-border/80 rounded p-2">
+              <div class="text-[10px] text-slate-400 uppercase">Profit Factor</div>
+              <div id="history-kpi-pf" class="text-sm font-bold text-cyan-300 mt-0.5">0.00</div>
+            </div>
+            <div class="bg-dark-bg/80 border border-dark-border/80 rounded p-2">
+              <div class="text-[10px] text-slate-400 uppercase">Max Drawdown</div>
+              <div id="history-kpi-dd" class="text-sm font-bold text-rose-400 mt-0.5">$0.00</div>
+            </div>
+            <div class="bg-dark-bg/80 border border-dark-border/80 rounded p-2">
+              <div class="text-[10px] text-slate-400 uppercase">Volume / Hold</div>
+              <div id="history-kpi-vol" class="text-sm font-bold text-slate-200 mt-0.5">0</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Historical Equity Curve -->
+        <div class="bg-dark-card border border-dark-border rounded-lg p-3 shadow-lg flex flex-col">
+          <div class="flex items-center justify-between mb-2">
+            <div class="flex items-center space-x-2">
+              <h3 class="text-xs uppercase tracking-wider font-semibold text-slate-300">Cumulative Net PnL Curve</h3>
+              <span id="history-chart-filter-badge" class="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-900 text-slate-300 border border-slate-700">All Strategies</span>
+            </div>
+            <button id="history-clear-strategy-btn" onclick="setHistoryStrategyFilter('all')"
+                    class="hidden px-2 py-0.5 rounded text-[10px] font-mono bg-cyan-950 text-cyan-300 border border-cyan-800 hover:bg-cyan-900/60">
+              Reset Strategy Filter
+            </button>
+          </div>
+          <div class="relative w-full h-56 rounded bg-dark-bg/60 overflow-hidden">
+            <div id="history-equity-chart" class="w-full h-full"></div>
+            <div id="history-equity-empty" class="hidden absolute inset-0 flex items-center justify-center text-xs font-mono text-slate-500">
+              No closed trades to plot for this selection.
+            </div>
+          </div>
+        </div>
+
+        <!-- Per-Strategy Breakdown & Exit Reasons -->
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-3">
+          <div class="xl:col-span-8 bg-dark-card border border-dark-border rounded-lg p-3 shadow-lg">
+            <div class="flex items-center justify-between mb-2">
+              <h3 class="text-xs uppercase tracking-wider font-semibold text-slate-300">Strategy Breakdown</h3>
+              <span class="text-[11px] font-mono text-slate-400">Click a row to filter chart & trades</span>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs font-mono">
+                <thead class="bg-dark-bg/60 border-b border-dark-border text-slate-400 text-[11px]">
+                  <tr>
+                    <th class="py-1.5 px-2">Strategy</th>
+                    <th class="py-1.5 px-2 text-right">Trades</th>
+                    <th class="py-1.5 px-2 text-right">Win %</th>
+                    <th class="py-1.5 px-2 text-right">PF</th>
+                    <th class="py-1.5 px-2 text-right">Avg bps</th>
+                    <th class="py-1.5 px-2 text-right">Fees ($)</th>
+                    <th class="py-1.5 px-2 text-right">Max DD</th>
+                    <th class="py-1.5 px-2 text-right">Net PnL ($)</th>
+                  </tr>
+                </thead>
+                <tbody id="history-strategies-tbody" class="divide-y divide-dark-border/40 text-slate-300"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="xl:col-span-4 bg-dark-card border border-dark-border rounded-lg p-3 shadow-lg flex flex-col">
+            <div class="flex items-center justify-between mb-2">
+              <h3 class="text-xs uppercase tracking-wider font-semibold text-slate-300">Exit Reasons</h3>
+              <span class="text-[11px] font-mono text-slate-400">Click to filter</span>
+            </div>
+            <div id="history-exit-reasons" class="flex flex-wrap gap-1.5 content-start text-xs font-mono"></div>
+          </div>
+        </div>
+
+        <!-- Historical Trades & Exchange Logs -->
+        <div class="bg-dark-card border border-dark-border rounded-lg p-3 shadow-lg">
+          <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2 mb-2.5 pb-2 border-b border-dark-border/70">
+            <div class="flex items-center space-x-1.5 text-xs font-mono">
+              <button id="history-subtab-trades" onclick="setHistorySubtab('trades')"
+                      class="px-2.5 py-1 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 font-semibold">
+                Closed Trades (<span id="history-subtab-trades-count">0</span>)
+              </button>
+              <button id="history-subtab-orders" onclick="setHistorySubtab('orders')"
+                      class="hidden px-2.5 py-1 rounded bg-slate-900 text-slate-400 border border-slate-800 hover:text-slate-200">
+                Live Orders (<span id="history-subtab-orders-count">0</span>)
+              </button>
+              <button id="history-subtab-fills" onclick="setHistorySubtab('fills')"
+                      class="hidden px-2.5 py-1 rounded bg-slate-900 text-slate-400 border border-slate-800 hover:text-slate-200">
+                On-Chain Fills (<span id="history-subtab-fills-count">0</span>)
+              </button>
+            </div>
+            <div id="history-filtered-pill" class="text-[11px] font-mono text-slate-400">Showing 0 trades</div>
+          </div>
+
+          <!-- Trade Filters Bar -->
+          <div id="history-trade-filters" class="grid grid-cols-2 sm:grid-cols-5 gap-2 mb-2.5 text-xs font-mono">
+            <select id="history-filter-strategy" onchange="setHistoryStrategyFilter(this.value)"
+                    class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-slate-200 focus:outline-none focus:border-cyan-600">
+              <option value="all">All Strategies</option>
+            </select>
+            <select id="history-filter-side" onchange="resetHistoryPageAndRenderTrades()"
+                    class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-slate-200 focus:outline-none focus:border-cyan-600">
+              <option value="all">All Sides</option>
+              <option value="LONG">LONG only</option>
+              <option value="SHORT">SHORT only</option>
+            </select>
+            <select id="history-filter-outcome" onchange="resetHistoryPageAndRenderTrades()"
+                    class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-slate-200 focus:outline-none focus:border-cyan-600">
+              <option value="all">All Outcomes</option>
+              <option value="win">Wins (&gt; $0)</option>
+              <option value="loss">Losses (&lt; $0)</option>
+            </select>
+            <select id="history-filter-reason" onchange="resetHistoryPageAndRenderTrades()"
+                    class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-slate-200 focus:outline-none focus:border-cyan-600">
+              <option value="all">All Exit Reasons</option>
+            </select>
+            <input id="history-filter-text" type="text" placeholder="Filter ID / notes..."
+                   oninput="resetHistoryPageAndRenderTrades()"
+                   class="bg-dark-bg border border-dark-border rounded px-2 py-1 text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-600" />
+          </div>
+
+          <!-- Closed Trades Table -->
+          <div id="history-panel-trades" class="flex flex-col">
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs font-mono">
+                <thead class="bg-dark-bg/60 border-b border-dark-border text-slate-400 text-[11px]">
+                  <tr>
+                    <th class="py-1.5 px-2">ID</th>
+                    <th class="py-1.5 px-2">Strategy</th>
+                    <th class="py-1.5 px-2">Side</th>
+                    <th class="py-1.5 px-2">Exec</th>
+                    <th class="py-1.5 px-2 text-right">Size</th>
+                    <th class="py-1.5 px-2">Entry Time</th>
+                    <th class="py-1.5 px-2 text-right">Entry Px</th>
+                    <th class="py-1.5 px-2">Exit Time</th>
+                    <th class="py-1.5 px-2 text-right">Exit Px</th>
+                    <th class="py-1.5 px-2 text-right">Hold</th>
+                    <th class="py-1.5 px-2">Exit Reason</th>
+                    <th class="py-1.5 px-2 text-right">Fees</th>
+                    <th class="py-1.5 px-2 text-right">Net PnL</th>
+                    <th class="py-1.5 px-2 text-right">Return</th>
+                  </tr>
+                </thead>
+                <tbody id="history-trades-tbody" class="divide-y divide-dark-border/40 text-slate-300"></tbody>
+              </table>
+            </div>
+
+            <!-- Pagination Controls -->
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 mt-2 border-t border-dark-border/60 text-xs font-mono text-slate-400">
+              <div class="flex items-center space-x-2">
+                <span>Rows:</span>
+                <select id="history-page-size" onchange="resetHistoryPageAndRenderTrades()"
+                        class="bg-dark-bg border border-dark-border rounded px-2 py-0.5 text-slate-200">
+                  <option value="50" selected>50</option>
+                  <option value="100">100</option>
+                  <option value="250">250</option>
+                </select>
+              </div>
+              <div class="flex items-center space-x-2">
+                <button id="history-page-prev" onclick="changeHistoryPage(-1)"
+                        class="px-2.5 py-1 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed">
+                  ← Prev
+                </button>
+                <span id="history-page-indicator" class="text-slate-300">Page 1 / 1</span>
+                <button id="history-page-next" onclick="changeHistoryPage(1)"
+                        class="px-2.5 py-1 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed">
+                  Next →
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Orders Table -->
+          <div id="history-panel-orders" class="hidden overflow-x-auto">
+            <table class="w-full text-left text-xs font-mono">
+              <thead class="bg-dark-bg/60 border-b border-dark-border text-slate-400 text-[11px]">
+                <tr>
+                  <th class="py-1.5 px-2">Event ID</th>
+                  <th class="py-1.5 px-2">Time</th>
+                  <th class="py-1.5 px-2">Event</th>
+                  <th class="py-1.5 px-2">Strategy</th>
+                  <th class="py-1.5 px-2">Side</th>
+                  <th class="py-1.5 px-2 text-right">Size</th>
+                  <th class="py-1.5 px-2 text-right">Price</th>
+                  <th class="py-1.5 px-2 text-center">TIF</th>
+                  <th class="py-1.5 px-2">Order ID</th>
+                  <th class="py-1.5 px-2">Status</th>
+                  <th class="py-1.5 px-2">Error</th>
+                </tr>
+              </thead>
+              <tbody id="history-orders-tbody" class="divide-y divide-dark-border/40 text-slate-300"></tbody>
+            </table>
+          </div>
+
+          <!-- On-Chain Fills Table -->
+          <div id="history-panel-fills" class="hidden overflow-x-auto">
+            <table class="w-full text-left text-xs font-mono">
+              <thead class="bg-dark-bg/60 border-b border-dark-border text-slate-400 text-[11px]">
+                <tr>
+                  <th class="py-1.5 px-2">Time</th>
+                  <th class="py-1.5 px-2">Dir</th>
+                  <th class="py-1.5 px-2">Side</th>
+                  <th class="py-1.5 px-2">Liquidity</th>
+                  <th class="py-1.5 px-2 text-right">Size</th>
+                  <th class="py-1.5 px-2 text-right">Price</th>
+                  <th class="py-1.5 px-2 text-right">Notional</th>
+                  <th class="py-1.5 px-2 text-right">Fee</th>
+                  <th class="py-1.5 px-2 text-right">Closed PnL</th>
+                  <th class="py-1.5 px-2">OID</th>
+                </tr>
+              </thead>
+              <tbody id="history-fills-tbody" class="divide-y divide-dark-border/40 text-slate-300"></tbody>
+            </table>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </section>
+
+  <!-- Session Audit Report Modal -->
+  <div id="modal-history-report" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+    <div class="bg-dark-card border border-dark-border rounded-lg max-w-5xl w-full max-h-[88vh] flex flex-col shadow-2xl">
+      <div class="flex items-center justify-between px-4 py-3 border-b border-dark-border">
+        <div class="flex items-center space-x-2">
+          <h3 class="text-sm font-bold text-cyan-300 font-mono">Session Audit Report</h3>
+          <span id="modal-history-report-sid" class="text-xs font-mono text-slate-400"></span>
+        </div>
+        <div class="flex items-center space-x-2">
+          <button onclick="copyHistoryReportMarkdown()" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-200 transition-colors">
+            Copy Markdown
+          </button>
+          <button onclick="closeHistoryReportModal()" class="px-2.5 py-1 rounded bg-rose-950 hover:bg-rose-900 border border-rose-800 text-xs font-mono text-rose-200 transition-colors">
+            Close
+          </button>
+        </div>
+      </div>
+      <pre id="modal-history-report-body" class="p-4 overflow-auto text-xs font-mono text-slate-200 whitespace-pre-wrap leading-relaxed bg-dark-bg/70 flex-1"></pre>
+    </div>
+  </div>
+
   <!-- Flatten Confirmation Modal -->
   <div id="modal-flatten" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
     <div class="bg-dark-card border border-rose-900 rounded-lg p-5 max-w-md w-full shadow-2xl">
@@ -417,6 +800,7 @@
   <script>
     let priceChart, priceSeries;
     let equityChart, equitySeries;
+    let historyEquityChart = null, historyEquitySeries = null;
     let ws = null;
     let lastMidPrice = null;
     let maxDepthVolume = 1.0;
@@ -495,13 +879,24 @@
         },
       });
 
-      // Handle window resize
-      window.addEventListener('resize', () => {
+      // Handle window resize safely (skip hidden containers with zero dimensions)
+      window.addEventListener('resize', resizeAllCharts);
+      resizeAllCharts();
+    }
+
+    function resizeAllCharts() {
+      const priceContainer = document.getElementById('price-chart-container');
+      const equityContainer = document.getElementById('equity-chart-container');
+      const histEquityContainer = document.getElementById('history-equity-chart');
+      if (priceChart && priceContainer && priceContainer.clientWidth > 0 && priceContainer.clientHeight > 0) {
         priceChart.applyOptions({ width: priceContainer.clientWidth, height: priceContainer.clientHeight });
+      }
+      if (equityChart && equityContainer && equityContainer.clientWidth > 0 && equityContainer.clientHeight > 0) {
         equityChart.applyOptions({ width: equityContainer.clientWidth, height: equityContainer.clientHeight });
-      });
-      priceChart.applyOptions({ width: priceContainer.clientWidth, height: priceContainer.clientHeight });
-      equityChart.applyOptions({ width: equityContainer.clientWidth, height: equityContainer.clientHeight });
+      }
+      if (historyEquityChart && histEquityContainer && histEquityContainer.clientWidth > 0 && histEquityContainer.clientHeight > 0) {
+        historyEquityChart.applyOptions({ width: histEquityContainer.clientWidth, height: histEquityContainer.clientHeight });
+      }
     }
 
     // Connect WebSocket
@@ -548,6 +943,7 @@
       // 1. Navigation & Badges
       if (m.coin) {
         currentCoin = m.coin.toUpperCase();
+        document.title = `${currentCoin} | Hyperliquid L2 Engine`;
       }
       if (m.network) document.getElementById('badge-network').innerText = m.network.toUpperCase();
       document.getElementById('badge-coin').innerText = currentCoin;
@@ -1262,8 +1658,814 @@
       }
     }
 
+    async function fetchStatusInitial() {
+      try {
+        const res = await fetch('/api/status');
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.coin) {
+            currentCoin = String(data.coin).toUpperCase();
+            document.title = `${currentCoin} | Hyperliquid L2 Engine`;
+            const coinBadge = document.getElementById('badge-coin');
+            if (coinBadge) coinBadge.innerText = currentCoin;
+          }
+          return data;
+        }
+      } catch (e) {
+        // Ignore startup race
+      }
+      return null;
+    }
+
+    function enterArchiveViewerMode() {
+      document.title = 'Session Viewer | Hyperliquid L2 Engine';
+      const hideIds = [
+        'badge-network',
+        'badge-coin',
+        'badge-fee-schedule',
+        'nav-scalping-toggle-btn',
+        'nav-market-toggle-btn',
+        'nav-live-telemetry-pills',
+        'tab-btn-live',
+        'ws-status',
+        'btn-flatten',
+      ];
+      for (const id of hideIds) {
+        const el = document.getElementById(id);
+        if (el) el.classList.add('hidden');
+      }
+      const modeBadge = document.getElementById('badge-mode');
+      if (modeBadge) {
+        modeBadge.innerText = 'SESSION VIEWER';
+        modeBadge.className = 'px-2 py-0.5 text-xs font-semibold rounded bg-cyan-950 text-cyan-300 border border-cyan-800';
+      }
+      switchDashboardView('history');
+    }
+
+    // -------------------------------------------------------------------------
+    // Previous Sessions Viewer
+    // -------------------------------------------------------------------------
+    let activeDashboardView = 'live';
+    let historySessionsLoadedOnce = false;
+    let historySessionsCache = [];
+    let historySelectedSessionId = null;
+    let historyDetailCache = null;
+    let historyActiveSubtab = 'trades';
+    let historyCurrentPage = 1;
+    let historyReportCache = '';
+    let historyFilterDebounce = null;
+
+    function escapeHtml(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function formatUsd(val, decimals = 2) {
+      const n = Number(val) || 0;
+      const absStr = Math.abs(n).toLocaleString(undefined, {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+      });
+      return `${n > 0 ? '+' : (n < 0 ? '-' : '')}$${absStr}`;
+    }
+
+    function formatPriceDynamic(val) {
+      const n = Number(val) || 0;
+      if (n <= 0) return '$0.00';
+      const minDec = n < 10 ? 4 : 2;
+      const maxDec = n < 10 ? 4 : (n < 100 ? 3 : 2);
+      return '$' + n.toLocaleString(undefined, { minimumFractionDigits: minDec, maximumFractionDigits: maxDec });
+    }
+
+    function formatDurationHuman(secs) {
+      const s = Math.max(0, Math.round(Number(secs) || 0));
+      if (s < 60) return `${s}s`;
+      const d = Math.floor(s / 86400);
+      const h = Math.floor((s % 86400) / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      if (d > 0) return `${d}d ${h}h ${m}m`;
+      if (h > 0) return `${h}h ${m}m`;
+      return `${m}m ${s % 60}s`;
+    }
+
+    function formatIsoShort(isoStr) {
+      if (!isoStr) return '--';
+      return String(isoStr).replace('T', ' ').slice(0, 19);
+    }
+
+    function switchDashboardView(view) {
+      activeDashboardView = view;
+      const liveMain = document.getElementById('main-live-view');
+      const histView = document.getElementById('view-history');
+      const btnLive = document.getElementById('tab-btn-live');
+      const btnHist = document.getElementById('tab-btn-history');
+
+      if (view === 'history') {
+        liveMain.classList.add('hidden');
+        histView.classList.remove('hidden');
+        btnHist.className = 'px-2.5 py-1 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 font-semibold transition-all';
+        btnLive.className = 'px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 border border-transparent transition-all';
+        if (!historySessionsLoadedOnce) {
+          loadSessionList(false, true);
+        } else {
+          requestAnimationFrame(resizeAllCharts);
+        }
+      } else {
+        histView.classList.add('hidden');
+        liveMain.classList.remove('hidden');
+        btnLive.className = 'px-2.5 py-1 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 font-semibold transition-all';
+        btnHist.className = 'px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 border border-transparent transition-all';
+        requestAnimationFrame(resizeAllCharts);
+      }
+    }
+
+    function ensureHistoryEquityChart() {
+      const container = document.getElementById('history-equity-chart');
+      if (!container || container.clientWidth <= 0) return;
+
+      if (!historyEquityChart) {
+        historyEquityChart = LightweightCharts.createChart(container, {
+          layout: {
+            background: { color: 'transparent' },
+            textColor: '#94a3b8',
+            fontSize: 11,
+            fontFamily: 'monospace',
+          },
+          grid: {
+            vertLines: { color: 'rgba(30, 41, 59, 0.4)' },
+            horzLines: { color: 'rgba(30, 41, 59, 0.4)' },
+          },
+          timeScale: {
+            timeVisible: true,
+            secondsVisible: true,
+            borderColor: '#1e293b',
+          },
+          rightPriceScale: {
+            borderColor: '#1e293b',
+          },
+          crosshair: {
+            vertLine: { color: '#06b6d4', width: 0.5 },
+            horzLine: { color: '#06b6d4', width: 0.5 },
+          },
+        });
+        historyEquitySeries = historyEquityChart.addAreaSeries({
+          topColor: 'rgba(16, 185, 129, 0.35)',
+          bottomColor: 'rgba(16, 185, 129, 0.0)',
+          lineColor: '#10b981',
+          lineWidth: 2,
+          priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
+        });
+      }
+      historyEquityChart.applyOptions({ width: container.clientWidth, height: container.clientHeight });
+    }
+
+    function onHistoryFilterChanged() {
+      clearTimeout(historyFilterDebounce);
+      historyFilterDebounce = setTimeout(() => loadSessionList(false), 180);
+    }
+
+    async function loadSessionList(showToastOnDone = false, autoSelectFirst = false) {
+      const listEl = document.getElementById('history-sessions-list');
+      const coinSel = document.getElementById('history-coin-filter');
+      const includeEmpty = document.getElementById('history-include-empty').checked;
+      const searchText = (document.getElementById('history-search-input').value || '').trim();
+      const selectedCoin = coinSel ? coinSel.value : 'all';
+
+      const params = new URLSearchParams({
+        limit: '150',
+        include_empty: includeEmpty ? 'true' : 'false',
+      });
+      if (selectedCoin && selectedCoin !== 'all') params.set('coin', selectedCoin);
+      if (searchText) params.set('search', searchText);
+
+      if (!historySessionsLoadedOnce) {
+        listEl.innerHTML = '<div class="text-center text-slate-400 py-8 text-xs font-mono">Loading session archive...</div>';
+      }
+
+      try {
+        const res = await fetch(`/api/sessions?${params.toString()}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Failed to load sessions');
+
+        historySessionsLoadedOnce = true;
+        historySessionsCache = data.sessions || [];
+        populateCoinFilterOptions(data.available_coins || [], selectedCoin);
+        renderHistorySessionList();
+
+        if (autoSelectFirst && !historySelectedSessionId && historySessionsCache.length > 0) {
+          const matchCurrent = historySessionsCache.find(
+            s => String(s.coin || '').toUpperCase() === currentCoin && !s.is_current_session
+          ) || historySessionsCache.find(
+            s => String(s.coin || '').toUpperCase() === currentCoin
+          ) || historySessionsCache[0];
+          if (matchCurrent) {
+            selectSession(matchCurrent.session_id);
+          }
+        }
+        if (showToastOnDone) {
+          showToast(`Loaded ${historySessionsCache.length} sessions`, 'success');
+        }
+      } catch (e) {
+        listEl.innerHTML = `<div class="text-center text-rose-400 py-6 text-xs font-mono">Error loading sessions: ${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    function populateCoinFilterOptions(coins, prevValue) {
+      const sel = document.getElementById('history-coin-filter');
+      if (!sel) return;
+      let html = '<option value="all">All Coins</option>';
+      for (const c of coins) {
+        html += `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`;
+      }
+      sel.innerHTML = html;
+      if (prevValue && (prevValue === 'all' || coins.includes(prevValue))) {
+        sel.value = prevValue;
+      }
+    }
+
+    function renderHistorySessionList() {
+      const listEl = document.getElementById('history-sessions-list');
+      const countBadge = document.getElementById('history-count-badge');
+      const modeFilter = document.getElementById('history-mode-filter').value;
+
+      const filtered = historySessionsCache.filter(s => {
+        if (modeFilter === 'live') return Boolean(s.is_live_mode);
+        if (modeFilter === 'paper') return !s.is_live_mode;
+        if (modeFilter === 'closed') return s.status === 'CLOSED';
+        if (modeFilter === 'running') return s.status === 'RUNNING';
+        return true;
+      });
+
+      if (countBadge) countBadge.innerText = String(filtered.length);
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = '<div class="text-center text-slate-500 py-8 text-xs font-mono">No matching sessions found.</div>';
+        return;
+      }
+
+      let html = '';
+      for (const s of filtered) {
+        const isSel = s.session_id === historySelectedSessionId;
+        const cardBorder = isSel
+          ? 'bg-cyan-950/35 border-cyan-500 shadow-sm'
+          : 'bg-dark-bg/80 border-dark-border hover:border-slate-600';
+        const netVal = Number(s.net_pnl_usd) || 0;
+        const pnlColor = netVal > 0 ? 'text-emerald-400' : (netVal < 0 ? 'text-rose-400' : 'text-slate-300');
+        const modeBadge = s.is_live_mode
+          ? '<span class="px-1.5 py-0.2 rounded text-[9px] font-bold bg-rose-950 text-rose-300 border border-rose-800">LIVE</span>'
+          : '<span class="px-1.5 py-0.2 rounded text-[9px] font-bold bg-purple-950 text-purple-300 border border-purple-800">PAPER</span>';
+        const statusBadge = s.is_current_session
+          ? '<span class="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-950 text-emerald-300 border border-emerald-800">ACTIVE NOW</span>'
+          : (s.status === 'RUNNING'
+            ? '<span class="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-950 text-amber-300 border border-amber-800">RUNNING</span>'
+            : '<span class="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-slate-900 text-slate-400 border border-slate-700">CLOSED</span>');
+
+        const strats = s.enabled_strategies || [];
+        const stratChips = strats.slice(0, 2).map(
+          st => `<span class="px-1.5 py-0.2 rounded text-[9px] bg-slate-900 text-slate-300 border border-slate-800">${escapeHtml(st.replace(/_/g, ' '))}</span>`
+        ).join('');
+        const extraStrats = strats.length > 2
+          ? `<span class="px-1.5 py-0.2 rounded text-[9px] bg-slate-900 text-slate-400 border border-slate-800">+${strats.length - 2}</span>`
+          : '';
+
+        html += `
+          <button type="button" data-session-id="${escapeHtml(s.session_id)}" onclick="selectSession(this.dataset.sessionId)"
+                  class="w-full text-left rounded-lg p-2.5 border transition-all flex flex-col space-y-1.5 ${cardBorder}">
+            <div class="flex items-center justify-between gap-1">
+              <div class="flex items-center flex-wrap gap-1">
+                <span class="px-1.5 py-0.2 rounded text-[10px] font-mono font-bold bg-slate-800 text-yellow-400 border border-slate-700">${escapeHtml(s.coin)}</span>
+                ${modeBadge}
+                ${statusBadge}
+              </div>
+              <span class="font-mono text-xs font-bold ${pnlColor}">${formatUsd(netVal)}</span>
+            </div>
+            <div class="text-[11px] font-mono text-slate-300 truncate">${escapeHtml(s.session_id)}</div>
+            <div class="flex items-center justify-between text-[10px] font-mono text-slate-400">
+              <span>${escapeHtml(formatIsoShort(s.start_time_iso))}</span>
+              <span class="text-cyan-400">${formatDurationHuman(s.duration_secs)}</span>
+            </div>
+            <div class="grid grid-cols-3 gap-1 text-[10px] font-mono text-slate-400 pt-0.5">
+              <div>Trades: <span class="text-slate-200">${s.total_trades || 0}</span></div>
+              <div>Win: <span class="text-emerald-400">${(s.win_rate_pct || 0).toFixed(1)}%</span></div>
+              <div>PF: <span class="text-cyan-300">${(s.profit_factor || 0).toFixed(2)}</span></div>
+            </div>
+            ${strats.length ? `<div class="flex flex-wrap gap-1 pt-0.5">${stratChips}${extraStrats}</div>` : ''}
+          </button>
+        `;
+      }
+      listEl.innerHTML = html;
+    }
+
+    async function selectSession(sessionId) {
+      historySelectedSessionId = sessionId;
+      renderHistorySessionList();
+
+      const emptyEl = document.getElementById('history-empty-state');
+      const detailEl = document.getElementById('history-detail-content');
+
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}?limit=5000`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Failed to load session details');
+
+        historyDetailCache = data;
+        emptyEl.classList.add('hidden');
+        detailEl.classList.remove('hidden');
+
+        // Reset trade filters for freshly selected session
+        document.getElementById('history-filter-side').value = 'all';
+        document.getElementById('history-filter-outcome').value = 'all';
+        document.getElementById('history-filter-text').value = '';
+        historyCurrentPage = 1;
+        setHistorySubtab('trades');
+
+        renderHistoryDetail(data);
+      } catch (e) {
+        showToast(`Failed to load session: ${e.message}`, 'error');
+      }
+    }
+
+    function renderHistoryDetail(d) {
+      document.getElementById('history-detail-id').innerText = d.session_id || '--';
+      document.getElementById('history-detail-coin').innerText = (d.coin || '--').toUpperCase();
+      document.getElementById('history-detail-network').innerText = (d.network || '--').toUpperCase();
+
+      const modeEl = document.getElementById('history-detail-mode');
+      modeEl.innerText = d.is_live_mode ? 'LIVE' : 'PAPER';
+      modeEl.className = d.is_live_mode
+        ? 'px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-rose-950 text-rose-300 border border-rose-800'
+        : 'px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-purple-950 text-purple-300 border border-purple-800';
+
+      const statusEl = document.getElementById('history-detail-status');
+      statusEl.innerText = d.is_current_session ? 'ACTIVE NOW' : (d.status || 'UNKNOWN');
+      statusEl.className = d.is_current_session
+        ? 'px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-emerald-950 text-emerald-300 border border-emerald-800'
+        : (d.status === 'RUNNING'
+          ? 'px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-amber-950 text-amber-300 border border-amber-800'
+          : 'px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-slate-800 text-slate-300 border border-slate-700');
+
+      const winStr = `${formatIsoShort(d.start_time_iso)}  →  ${formatIsoShort(d.end_time_iso)}`;
+      document.getElementById('history-detail-window').innerText = winStr;
+      document.getElementById('history-detail-duration').innerText = formatDurationHuman(d.duration_secs);
+
+      // Exports & report links
+      const files = d.files || {};
+      const sidEnc = encodeURIComponent(d.session_id);
+      const btnViewRep = document.getElementById('history-btn-view-report');
+      const btnExpTrades = document.getElementById('history-btn-export-trades');
+      const btnExpOrders = document.getElementById('history-btn-export-orders');
+      const btnExpRep = document.getElementById('history-btn-export-report');
+
+      btnViewRep.classList.toggle('hidden', !files.has_report);
+      btnExpRep.classList.toggle('hidden', !files.has_report);
+      btnExpTrades.classList.toggle('hidden', !files.has_trades_csv);
+      btnExpOrders.classList.toggle('hidden', !files.has_live_orders_csv);
+
+      if (files.has_trades_csv) btnExpTrades.href = `/api/sessions/${sidEnc}/export?kind=trades`;
+      if (files.has_live_orders_csv) btnExpOrders.href = `/api/sessions/${sidEnc}/export?kind=live_orders`;
+      if (files.has_report) btnExpRep.href = `/api/sessions/${sidEnc}/export?kind=report`;
+
+      // Exchange reconciliation banner
+      const recBanner = document.getElementById('history-reconcile-banner');
+      if (d.live_exchange_reconciliation) {
+        const rec = d.live_exchange_reconciliation;
+        recBanner.classList.remove('hidden');
+        document.getElementById('history-rec-fills').innerText = `${rec.total_fills || 0} (${rec.maker_fills || 0}M / ${rec.taker_fills || 0}T)`;
+        document.getElementById('history-rec-vol').innerText = `${Number(rec.total_volume_btc || 0).toFixed(4)} ${d.coin}`;
+        document.getElementById('history-rec-closed').innerText = formatUsd(rec.real_closed_pnl_usd || 0, 4);
+        document.getElementById('history-rec-fees').innerText = `$${Number(rec.real_fees_paid_usd || 0).toFixed(4)}`;
+        const recNet = Number(rec.real_net_realized_usd || 0);
+        const recNetEl = document.getElementById('history-rec-net');
+        recNetEl.innerText = formatUsd(recNet, 4);
+        recNetEl.className = `font-bold ${recNet >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
+      } else {
+        recBanner.classList.add('hidden');
+      }
+
+      // KPI Strip
+      const sum = d.summary || {};
+      const netEl = document.getElementById('history-kpi-net');
+      const netV = Number(sum.net_pnl_usd || 0);
+      netEl.innerText = formatUsd(netV);
+      netEl.className = `text-sm font-bold mt-0.5 ${netV > 0 ? 'text-emerald-400' : (netV < 0 ? 'text-rose-400' : 'text-slate-200')}`;
+
+      const grossEl = document.getElementById('history-kpi-gross');
+      const grossV = Number(sum.gross_pnl_usd || 0);
+      grossEl.innerText = formatUsd(grossV);
+      grossEl.className = `text-sm font-bold mt-0.5 ${grossV > 0 ? 'text-emerald-400' : (grossV < 0 ? 'text-rose-400' : 'text-slate-200')}`;
+
+      document.getElementById('history-kpi-fees').innerText = `$${Number(sum.total_fees_usd || 0).toFixed(2)}`;
+      document.getElementById('history-kpi-trades').innerText = `${sum.total_trades || 0} (${sum.winning_trades || 0}W / ${sum.losing_trades || 0}L)`;
+      document.getElementById('history-kpi-winrate').innerText = `${Number(sum.win_rate_pct || 0).toFixed(1)}%`;
+      document.getElementById('history-kpi-pf').innerText = Number(sum.profit_factor || 0).toFixed(2);
+      document.getElementById('history-kpi-dd').innerText = `$${Number(sum.max_drawdown_usd || 0).toFixed(2)}`;
+      document.getElementById('history-kpi-vol').innerText = `${Number(sum.total_volume_btc || 0).toFixed(2)} · ${Number(sum.avg_hold_secs || 0).toFixed(1)}s`;
+
+      // Subtab counts
+      document.getElementById('history-subtab-trades-count').innerText = String(d.total_filtered_trades ?? (d.trades || []).length);
+      const ordersTab = document.getElementById('history-subtab-orders');
+      const fillsTab = document.getElementById('history-subtab-fills');
+      ordersTab.classList.toggle('hidden', !(d.live_orders_total > 0));
+      fillsTab.classList.toggle('hidden', !(d.live_fills_total > 0));
+      document.getElementById('history-subtab-orders-count').innerText = String(d.live_orders_total || 0);
+      document.getElementById('history-subtab-fills-count').innerText = String(d.live_fills_total || 0);
+
+      // Populate strategy & exit reason dropdowns
+      const stratSelect = document.getElementById('history-filter-strategy');
+      const stratNames = Object.keys(d.strategies || {}).sort();
+      stratSelect.innerHTML = '<option value="all">All Strategies</option>' +
+        stratNames.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n.replace(/_/g, ' '))}</option>`).join('');
+      stratSelect.value = 'all';
+
+      const reasonSelect = document.getElementById('history-filter-reason');
+      const reasons = Object.keys(d.exit_reasons || {}).sort();
+      reasonSelect.innerHTML = '<option value="all">All Exit Reasons</option>' +
+        reasons.map(r => `<option value="${escapeHtml(r)}">${escapeHtml(r)}</option>`).join('');
+      reasonSelect.value = 'all';
+
+      renderHistoryStrategiesTable(d.strategies || {}, 'all');
+      renderHistoryExitReasons(d.exit_reasons || {});
+      renderHistoryLiveOrdersTable(d.live_orders || []);
+      renderHistoryLiveFillsTable(d.live_fills || []);
+      renderHistoryTradesTable();
+
+      requestAnimationFrame(() => {
+        renderHistoryEquityChart(d.equity_curve || [], 'all');
+      });
+    }
+
+    function setHistoryStrategyFilter(strategyName) {
+      if (!historyDetailCache) return;
+      const target = strategyName || 'all';
+      const stratSelect = document.getElementById('history-filter-strategy');
+      if (stratSelect) stratSelect.value = target;
+
+      renderHistoryStrategiesTable(historyDetailCache.strategies || {}, target);
+      historyCurrentPage = 1;
+      renderHistoryTradesTable();
+
+      // Recompute equity curve from loaded trades if all trades are present; otherwise use server endpoint
+      if (target === 'all') {
+        renderHistoryEquityChart(historyDetailCache.equity_curve || [], 'all');
+      } else if (!historyDetailCache.truncated) {
+        const chrono = [...(historyDetailCache.trades || [])]
+          .filter(t => t.strategy === target)
+          .sort((a, b) => (a.trade_index || 0) - (b.trade_index || 0));
+        let cum = 0;
+        const pts = [];
+        for (const t of chrono) {
+          cum += Number(t.net_pnl_usd || 0);
+          const ep = t.exit_epoch || t.entry_epoch;
+          if (!ep) continue;
+          if (pts.length > 0 && pts[pts.length - 1].time === ep) {
+            pts[pts.length - 1].value = Math.round(cum * 100) / 100;
+          } else {
+            pts.push({ time: ep, value: Math.round(cum * 100) / 100 });
+          }
+        }
+        renderHistoryEquityChart(pts, target);
+      } else {
+        fetch(`/api/sessions/${encodeURIComponent(historyDetailCache.session_id)}?strategy=${encodeURIComponent(target)}&limit=1`)
+          .then(r => r.json())
+          .then(res => renderHistoryEquityChart(res.equity_curve || [], target))
+          .catch(() => {});
+      }
+    }
+
+    function renderHistoryEquityChart(points, activeStrategy) {
+      ensureHistoryEquityChart();
+      const emptyOverlay = document.getElementById('history-equity-empty');
+      const badge = document.getElementById('history-chart-filter-badge');
+      const clearBtn = document.getElementById('history-clear-strategy-btn');
+
+      if (activeStrategy && activeStrategy !== 'all') {
+        badge.innerText = `Strategy: ${activeStrategy.replace(/_/g, ' ')}`;
+        badge.className = 'px-2 py-0.5 rounded text-[10px] font-mono bg-cyan-950 text-cyan-300 border border-cyan-800';
+        clearBtn.classList.remove('hidden');
+      } else {
+        badge.innerText = 'All Strategies';
+        badge.className = 'px-2 py-0.5 rounded text-[10px] font-mono bg-slate-900 text-slate-300 border border-slate-700';
+        clearBtn.classList.add('hidden');
+      }
+
+      if (!historyEquitySeries) return;
+
+      // Guarantee strictly ascending timestamps for LightweightCharts
+      const cleanPoints = [];
+      let lastT = -Infinity;
+      for (const p of (points || [])) {
+        const t = Number(p.time);
+        const v = Number(p.value);
+        if (!Number.isFinite(t) || !Number.isFinite(v)) continue;
+        if (t > lastT) {
+          cleanPoints.push({ time: t, value: v });
+          lastT = t;
+        } else if (t === lastT && cleanPoints.length > 0) {
+          cleanPoints[cleanPoints.length - 1].value = v;
+        }
+      }
+
+      if (cleanPoints.length === 0) {
+        historyEquitySeries.setData([]);
+        emptyOverlay.classList.remove('hidden');
+        return;
+      }
+
+      emptyOverlay.classList.add('hidden');
+      const finalVal = cleanPoints[cleanPoints.length - 1].value;
+      if (finalVal >= 0) {
+        historyEquitySeries.applyOptions({
+          topColor: 'rgba(16, 185, 129, 0.35)',
+          bottomColor: 'rgba(16, 185, 129, 0.0)',
+          lineColor: '#10b981',
+        });
+      } else {
+        historyEquitySeries.applyOptions({
+          topColor: 'rgba(244, 63, 94, 0.35)',
+          bottomColor: 'rgba(244, 63, 94, 0.0)',
+          lineColor: '#f43f5e',
+        });
+      }
+      historyEquitySeries.setData(cleanPoints);
+      historyEquityChart.timeScale().fitContent();
+    }
+
+    function renderHistoryStrategiesTable(strategiesMap, activeStrategy) {
+      const tbody = document.getElementById('history-strategies-tbody');
+      const entries = Object.entries(strategiesMap || {});
+      if (entries.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="8" class="text-center py-4 text-slate-500">No strategy stats recorded.</td></tr>';
+        return;
+      }
+
+      entries.sort((a, b) => Number(b[1].net_pnl_usd || 0) - Number(a[1].net_pnl_usd || 0));
+      let html = '';
+      for (const [name, st] of entries) {
+        const isSel = activeStrategy === name;
+        const net = Number(st.net_pnl_usd || 0);
+        const pnlColor = net > 0 ? 'text-emerald-400 font-bold' : (net < 0 ? 'text-rose-400 font-bold' : 'text-slate-300');
+        const nextFilter = isSel ? 'all' : name;
+        const rowCls = isSel
+          ? 'bg-cyan-950/40 cursor-pointer'
+          : 'hover:bg-slate-900/60 cursor-pointer';
+        html += `
+          <tr data-strategy="${escapeHtml(nextFilter)}" onclick="setHistoryStrategyFilter(this.dataset.strategy)" class="${rowCls} transition-colors">
+            <td class="py-1.5 px-2 font-semibold ${isSel ? 'text-cyan-300' : 'text-slate-200'}">${escapeHtml(name.replace(/_/g, ' '))}</td>
+            <td class="py-1.5 px-2 text-right">${st.trades || 0}</td>
+            <td class="py-1.5 px-2 text-right text-emerald-400">${Number(st.win_rate_pct || 0).toFixed(1)}%</td>
+            <td class="py-1.5 px-2 text-right text-cyan-300">${Number(st.profit_factor || 0).toFixed(2)}</td>
+            <td class="py-1.5 px-2 text-right">${Number(st.avg_return_bps || 0).toFixed(2)}b</td>
+            <td class="py-1.5 px-2 text-right text-amber-300">$${Number(st.total_fees_usd || 0).toFixed(2)}</td>
+            <td class="py-1.5 px-2 text-right text-rose-400">$${Number(st.max_drawdown_usd || 0).toFixed(2)}</td>
+            <td class="py-1.5 px-2 text-right ${pnlColor}">${formatUsd(net)}</td>
+          </tr>
+        `;
+      }
+      tbody.innerHTML = html;
+    }
+
+    function renderHistoryExitReasons(reasonsMap) {
+      const container = document.getElementById('history-exit-reasons');
+      const entries = Object.entries(reasonsMap || {}).sort((a, b) => (b[1].count || 0) - (a[1].count || 0));
+      if (entries.length === 0) {
+        container.innerHTML = '<div class="text-slate-500 py-4 text-center w-full">No exit reasons recorded.</div>';
+        return;
+      }
+
+      let html = '';
+      for (const [reason, info] of entries) {
+        const net = Number(info.net_pnl_usd || 0);
+        const netCls = net >= 0 ? 'text-emerald-400' : 'text-rose-400';
+        html += `
+          <button type="button" data-reason="${escapeHtml(reason)}" onclick="filterByExitReason(this.dataset.reason)"
+                  class="px-2 py-1 rounded bg-dark-bg border border-dark-border hover:border-cyan-700 text-left transition-colors flex items-center space-x-2">
+            <span class="text-slate-200 font-semibold">${escapeHtml(reason)}</span>
+            <span class="text-cyan-400">${info.count || 0}</span>
+            <span class="${netCls}">${formatUsd(net)}</span>
+          </button>
+        `;
+      }
+      container.innerHTML = html;
+    }
+
+    function filterByExitReason(reason) {
+      const sel = document.getElementById('history-filter-reason');
+      if (!sel) return;
+      sel.value = sel.value === reason ? 'all' : reason;
+      setHistorySubtab('trades');
+      resetHistoryPageAndRenderTrades();
+    }
+
+    function setHistorySubtab(tab) {
+      historyActiveSubtab = tab;
+      const panels = {
+        trades: document.getElementById('history-panel-trades'),
+        orders: document.getElementById('history-panel-orders'),
+        fills: document.getElementById('history-panel-fills'),
+      };
+      const btns = {
+        trades: document.getElementById('history-subtab-trades'),
+        orders: document.getElementById('history-subtab-orders'),
+        fills: document.getElementById('history-subtab-fills'),
+      };
+      const filtersBar = document.getElementById('history-trade-filters');
+      if (filtersBar) filtersBar.classList.toggle('hidden', tab !== 'trades');
+
+      for (const k of Object.keys(panels)) {
+        if (panels[k]) panels[k].classList.toggle('hidden', k !== tab);
+        if (btns[k]) {
+          btns[k].className = (k === tab)
+            ? 'px-2.5 py-1 rounded bg-cyan-950 text-cyan-300 border border-cyan-800 font-semibold'
+            : (btns[k].classList.contains('hidden')
+              ? 'hidden px-2.5 py-1 rounded bg-slate-900 text-slate-400 border border-slate-800 hover:text-slate-200'
+              : 'px-2.5 py-1 rounded bg-slate-900 text-slate-400 border border-slate-800 hover:text-slate-200');
+        }
+      }
+    }
+
+    function resetHistoryPageAndRenderTrades() {
+      historyCurrentPage = 1;
+      renderHistoryTradesTable();
+    }
+
+    function changeHistoryPage(delta) {
+      historyCurrentPage = Math.max(1, historyCurrentPage + delta);
+      renderHistoryTradesTable();
+    }
+
+    function renderHistoryTradesTable() {
+      const tbody = document.getElementById('history-trades-tbody');
+      const pill = document.getElementById('history-filtered-pill');
+      if (!historyDetailCache) return;
+
+      const allTrades = historyDetailCache.trades || [];
+      const fStrat = document.getElementById('history-filter-strategy').value;
+      const fSide = document.getElementById('history-filter-side').value;
+      const fOutcome = document.getElementById('history-filter-outcome').value;
+      const fReason = document.getElementById('history-filter-reason').value;
+      const fText = (document.getElementById('history-filter-text').value || '').trim().toLowerCase();
+
+      const filtered = allTrades.filter(t => {
+        if (fStrat !== 'all' && t.strategy !== fStrat) return false;
+        if (fSide !== 'all' && t.side !== fSide) return false;
+        if (fOutcome === 'win' && !(t.net_pnl_usd > 0)) return false;
+        if (fOutcome === 'loss' && !(t.net_pnl_usd < 0)) return false;
+        if (fReason !== 'all' && t.exit_reason !== fReason) return false;
+        if (fText) {
+          const hay = `${t.trade_id} ${t.strategy} ${t.exit_reason} ${t.notes}`.toLowerCase();
+          if (!hay.includes(fText)) return false;
+        }
+        return true;
+      });
+
+      const pageSize = parseInt(document.getElementById('history-page-size').value, 10) || 50;
+      const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+      if (historyCurrentPage > totalPages) historyCurrentPage = totalPages;
+
+      const startIdx = (historyCurrentPage - 1) * pageSize;
+      const pageRows = filtered.slice(startIdx, startIdx + pageSize);
+
+      const filtNet = filtered.reduce((acc, t) => acc + Number(t.net_pnl_usd || 0), 0);
+      pill.innerHTML = `${filtered.length} matching trades · Net: <span class="${filtNet >= 0 ? 'text-emerald-400' : 'text-rose-400'} font-bold">${formatUsd(filtNet)}</span>`;
+
+      document.getElementById('history-page-indicator').innerText = `Page ${historyCurrentPage} / ${totalPages}`;
+      document.getElementById('history-page-prev').disabled = historyCurrentPage <= 1;
+      document.getElementById('history-page-next').disabled = historyCurrentPage >= totalPages;
+
+      if (pageRows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="14" class="text-center py-6 text-slate-500">No trades match current filters.</td></tr>';
+        return;
+      }
+
+      let html = '';
+      for (const t of pageRows) {
+        const sideCls = t.side === 'LONG' ? 'text-emerald-400' : 'text-rose-400';
+        const net = Number(t.net_pnl_usd || 0);
+        const pnlCls = net > 0 ? 'text-emerald-400 font-bold' : (net < 0 ? 'text-rose-400 font-bold' : 'text-slate-400');
+        const retBps = Number(t.return_bps || 0);
+        html += `
+          <tr class="hover:bg-slate-900/50 transition-colors">
+            <td class="py-1 px-2 text-slate-400">${escapeHtml(t.trade_id)}</td>
+            <td class="py-1 px-2 text-slate-200 font-medium">${escapeHtml((t.strategy || '').replace(/_/g, ' '))}</td>
+            <td class="py-1 px-2 ${sideCls} font-bold">${escapeHtml(t.side)}</td>
+            <td class="py-1 px-2 text-slate-400">${escapeHtml(t.execution_type)}</td>
+            <td class="py-1 px-2 text-right text-slate-300">${Number(t.size || 0).toFixed(4)}</td>
+            <td class="py-1 px-2 text-slate-400 whitespace-nowrap">${escapeHtml(formatIsoShort(t.entry_time))}</td>
+            <td class="py-1 px-2 text-right text-slate-300">${formatPriceDynamic(t.entry_price)}</td>
+            <td class="py-1 px-2 text-slate-400 whitespace-nowrap">${escapeHtml(formatIsoShort(t.exit_time))}</td>
+            <td class="py-1 px-2 text-right text-slate-300">${formatPriceDynamic(t.exit_price)}</td>
+            <td class="py-1 px-2 text-right text-slate-400">${Number(t.holding_secs || 0).toFixed(1)}s</td>
+            <td class="py-1 px-2 text-yellow-400 text-[10px]">${escapeHtml(t.exit_reason)}</td>
+            <td class="py-1 px-2 text-right text-amber-300">$${Number(t.total_fees_usd || 0).toFixed(2)}</td>
+            <td class="py-1 px-2 text-right ${pnlCls}">${formatUsd(net)}</td>
+            <td class="py-1 px-2 text-right ${pnlCls}">${retBps >= 0 ? '+' : ''}${retBps.toFixed(1)}b</td>
+          </tr>
+        `;
+      }
+      tbody.innerHTML = html;
+    }
+
+    function renderHistoryLiveOrdersTable(orders) {
+      const tbody = document.getElementById('history-orders-tbody');
+      if (!orders || orders.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="11" class="text-center py-6 text-slate-500">No live order events recorded.</td></tr>';
+        return;
+      }
+      let html = '';
+      for (const o of orders.slice(0, 500)) {
+        const ev = o.event_type || '';
+        const evCls = ev === 'FILLED' || ev === 'RESTING' ? 'text-emerald-400' : (ev === 'REJECTED' ? 'text-rose-400' : 'text-amber-300');
+        const sideCls = o.side === 'BUY' ? 'text-emerald-400' : 'text-rose-400';
+        html += `
+          <tr class="hover:bg-slate-900/50 transition-colors">
+            <td class="py-1 px-2 text-slate-400">${escapeHtml(o.event_id)}</td>
+            <td class="py-1 px-2 text-slate-400 whitespace-nowrap">${escapeHtml(formatIsoShort(o.timestamp))}</td>
+            <td class="py-1 px-2 font-bold ${evCls}">${escapeHtml(ev)}</td>
+            <td class="py-1 px-2 text-slate-200">${escapeHtml((o.strategy_name || '').replace(/_/g, ' '))}</td>
+            <td class="py-1 px-2 font-bold ${sideCls}">${escapeHtml(o.side)}</td>
+            <td class="py-1 px-2 text-right">${escapeHtml(o.size_btc)}</td>
+            <td class="py-1 px-2 text-right">${formatPriceDynamic(o.price)}</td>
+            <td class="py-1 px-2 text-center text-slate-400">${escapeHtml(o.tif)}</td>
+            <td class="py-1 px-2 text-slate-400">${escapeHtml(o.order_id || '-')}</td>
+            <td class="py-1 px-2 text-slate-300">${escapeHtml(o.status)}</td>
+            <td class="py-1 px-2 text-rose-300 text-[10px]">${escapeHtml(o.error || '')}</td>
+          </tr>
+        `;
+      }
+      tbody.innerHTML = html;
+    }
+
+    function renderHistoryLiveFillsTable(fills) {
+      const tbody = document.getElementById('history-fills-tbody');
+      if (!fills || fills.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="10" class="text-center py-6 text-slate-500">No on-chain exchange fills recorded.</td></tr>';
+        return;
+      }
+      let html = '';
+      for (const f of fills.slice(0, 500)) {
+        const pnl = Number(f.closed_pnl_usd || 0);
+        const pnlCls = pnl > 0 ? 'text-emerald-400 font-bold' : (pnl < 0 ? 'text-rose-400 font-bold' : 'text-slate-400');
+        html += `
+          <tr class="hover:bg-slate-900/50 transition-colors">
+            <td class="py-1 px-2 text-slate-400 whitespace-nowrap">${escapeHtml(formatIsoShort(f.time_iso))}</td>
+            <td class="py-1 px-2 text-slate-200">${escapeHtml(f.dir)}</td>
+            <td class="py-1 px-2 text-slate-300">${escapeHtml(f.side)}</td>
+            <td class="py-1 px-2 text-cyan-300">${escapeHtml(f.crossed)}</td>
+            <td class="py-1 px-2 text-right">${escapeHtml(f.size_btc)}</td>
+            <td class="py-1 px-2 text-right">${formatPriceDynamic(f.price)}</td>
+            <td class="py-1 px-2 text-right">$${Number(f.notional_usd || 0).toFixed(2)}</td>
+            <td class="py-1 px-2 text-right text-amber-300">$${Number(f.fee_usd || 0).toFixed(4)}</td>
+            <td class="py-1 px-2 text-right ${pnlCls}">${formatUsd(pnl, 4)}</td>
+            <td class="py-1 px-2 text-slate-400">${escapeHtml(f.oid)}</td>
+          </tr>
+        `;
+      }
+      tbody.innerHTML = html;
+    }
+
+    async function openHistoryReportModal() {
+      if (!historyDetailCache || !historyDetailCache.session_id) return;
+      const modal = document.getElementById('modal-history-report');
+      const sidEl = document.getElementById('modal-history-report-sid');
+      const bodyEl = document.getElementById('modal-history-report-body');
+
+      sidEl.innerText = historyDetailCache.session_id;
+      bodyEl.textContent = 'Loading audit report...';
+      modal.classList.remove('hidden');
+
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(historyDetailCache.session_id)}/report`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Report not found');
+        historyReportCache = data.markdown || '';
+        bodyEl.textContent = historyReportCache;
+      } catch (e) {
+        bodyEl.textContent = `Unable to load report: ${e.message}`;
+      }
+    }
+
+    function closeHistoryReportModal() {
+      document.getElementById('modal-history-report').classList.add('hidden');
+    }
+
+    function copyHistoryReportMarkdown() {
+      if (!historyReportCache || !navigator.clipboard) return;
+      navigator.clipboard.writeText(historyReportCache)
+        .then(() => showToast('Audit report markdown copied', 'success'))
+        .catch(() => {});
+    }
+
     // Start everything on load
-    window.addEventListener('DOMContentLoaded', () => {
+    window.addEventListener('DOMContentLoaded', async () => {
+      const status = await fetchStatusInitial();
+      if (status && status.viewer_only) {
+        enterArchiveViewerMode();
+        return;
+      }
       initCharts();
       fetchStrategiesInitial();
       connectWebSocket();
