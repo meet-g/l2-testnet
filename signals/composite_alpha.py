@@ -78,6 +78,56 @@ class CompositeAlphaSignal(BaseSignal):
         self.signal_dynamic_spread = DynamicSpreadSignal()
         self.signal_stock_micro = StockMicrostructureSignal()
 
+        # Share stateless/bucket-cached VPIN calculator across sub-signals to avoid 5x redundant compute
+        self.signal_mom.vpin = self.signal_vpin
+        self.signal_convexity.vpin_signal = self.signal_vpin
+        self.signal_hedged.vpin_signal = self.signal_vpin
+        self.signal_queue_replenishment.vpin_signal = self.signal_vpin
+
+        self._sub_signal_map: Dict[str, BaseSignal] = {
+            "WOBI": self.signal_wobi,
+            "VOI": self.signal_voi,
+            "MicroPrice": self.signal_microprice,
+            "VPIN": self.signal_vpin,
+            "Absorption": self.signal_absorption,
+            "Sweep": self.signal_sweep,
+            "QDAP": self.signal_qdap,
+            "MomentumExpansion": self.signal_mom,
+            "ConvexityCascade": self.signal_convexity,
+            "HedgedConvexity": self.signal_hedged,
+            "QueueReplenishment": self.signal_queue_replenishment,
+            "InstantFill": self.signal_instant_fill,
+            "DynamicSpread": self.signal_dynamic_spread,
+            "StockMicrostructure": self.signal_stock_micro,
+        }
+
+    def compute_single(
+        self,
+        sig_key: str,
+        book: OrderBook,
+        trades: TradeManager,
+        timestamp_ms: Optional[int] = None,
+    ) -> Optional[SignalResult]:
+        """Fast-path single sub-signal evaluation (<25us) for live order execution priority."""
+        if sig_key == "CompositeAlpha":
+            return None
+        if not self.is_enabled(sig_key):
+            now_ms = timestamp_ms or book.last_update_time_ms
+            return SignalResult(sig_key, 0.0, 0.0, 0.0, now_ms, {"enabled": False})
+        now_ms = timestamp_ms or book.last_update_time_ms
+        if sig_key == "AdaptiveML":
+            if self.signal_adaptive is None:
+                self.signal_adaptive = AdaptiveAlphaSignal()
+            res = self.signal_adaptive.compute(book, trades, now_ms)
+            res.metadata["enabled"] = True
+            return res
+        sig_obj = self._sub_signal_map.get(sig_key)
+        if sig_obj is None:
+            return None
+        res = sig_obj.compute(book, trades, now_ms)
+        res.metadata["enabled"] = True
+        return res
+
     def is_enabled(self, sig_name: str) -> bool:
         """Returns True if the signal is enabled in configuration."""
         val = self._enabled_signals_cache.get(sig_name)
@@ -91,8 +141,10 @@ class CompositeAlphaSignal(BaseSignal):
         book: OrderBook,
         trades: TradeManager,
         timestamp_ms: Optional[int] = None,
+        precomputed_single: Optional[Dict[str, SignalResult]] = None,
     ) -> SignalResult:
         now_ms = timestamp_ms or book.last_update_time_ms
+        pre = precomputed_single or {}
 
         en_wobi = self.is_enabled("WOBI")
         en_voi = self.is_enabled("VOI")
@@ -110,34 +162,50 @@ class CompositeAlphaSignal(BaseSignal):
         en_dynamic_spread = self.is_enabled("DynamicSpread")
         en_stock_micro = self.is_enabled("StockMicrostructure")
 
-        res_wobi = self.signal_wobi.compute(book, trades, now_ms) if en_wobi else SignalResult("WOBI", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_voi = self.signal_voi.compute(book, trades, now_ms) if en_voi else SignalResult("VOI", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_mp = self.signal_microprice.compute(book, trades, now_ms) if en_mp else SignalResult("MicroPrice", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_vpin = self.signal_vpin.compute(book, trades, now_ms) if en_vpin else SignalResult("VPIN", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_abs = self.signal_absorption.compute(book, trades, now_ms) if en_abs else SignalResult("Absorption", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_sweep = self.signal_sweep.compute(book, trades, now_ms) if en_sweep else SignalResult("Sweep", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        if en_adaptive:
-            if self.signal_adaptive is None:
-                self.signal_adaptive = AdaptiveAlphaSignal()
-            res_adaptive = self.signal_adaptive.compute(book, trades, now_ms)
-        else:
-            res_adaptive = SignalResult("AdaptiveML", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_qdap = self.signal_qdap.compute(book, trades, now_ms) if en_qdap else SignalResult("QDAP", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_mom = self.signal_mom.compute(book, trades, now_ms) if en_mom else SignalResult("MomentumExpansion", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_convexity = self.signal_convexity.compute(book, trades, now_ms) if en_convexity else SignalResult("ConvexityCascade", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_hedged = self.signal_hedged.compute(book, trades, now_ms) if en_hedged else SignalResult("HedgedConvexity", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_qr = self.signal_queue_replenishment.compute(book, trades, now_ms) if en_qr else SignalResult("QueueReplenishment", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_instant_fill = self.signal_instant_fill.compute(book, trades, now_ms) if en_instant_fill else SignalResult("InstantFill", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_dynamic_spread = self.signal_dynamic_spread.compute(book, trades, now_ms) if en_dynamic_spread else SignalResult("DynamicSpread", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
-        res_stock_micro = self.signal_stock_micro.compute(book, trades, now_ms) if en_stock_micro else SignalResult("StockMicrostructure", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
+        res_wobi = pre["WOBI"] if "WOBI" in pre else (self.signal_wobi.compute(book, trades, now_ms) if en_wobi else SignalResult("WOBI", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_voi = pre["VOI"] if "VOI" in pre else (self.signal_voi.compute(book, trades, now_ms) if en_voi else SignalResult("VOI", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_mp = pre["MicroPrice"] if "MicroPrice" in pre else (self.signal_microprice.compute(book, trades, now_ms) if en_mp else SignalResult("MicroPrice", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_vpin = pre["VPIN"] if "VPIN" in pre else (self.signal_vpin.compute(book, trades, now_ms) if en_vpin else SignalResult("VPIN", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_abs = pre["Absorption"] if "Absorption" in pre else (self.signal_absorption.compute(book, trades, now_ms) if en_abs else SignalResult("Absorption", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_sweep = pre["Sweep"] if "Sweep" in pre else (self.signal_sweep.compute(book, trades, now_ms) if en_sweep else SignalResult("Sweep", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
 
-        # Attach enabled state to sub-signal metadata
+        # Attach enabled state before passing precomputed base signals into AdaptiveML
         res_wobi.metadata["enabled"] = en_wobi
         res_voi.metadata["enabled"] = en_voi
         res_mp.metadata["enabled"] = en_mp
         res_vpin.metadata["enabled"] = en_vpin
         res_abs.metadata["enabled"] = en_abs
         res_sweep.metadata["enabled"] = en_sweep
+
+        if "AdaptiveML" in pre:
+            res_adaptive = pre["AdaptiveML"]
+        elif en_adaptive:
+            if self.signal_adaptive is None:
+                self.signal_adaptive = AdaptiveAlphaSignal()
+            res_adaptive = self.signal_adaptive.compute(
+                book,
+                trades,
+                now_ms,
+                precomputed={
+                    "WOBI": res_wobi,
+                    "VOI": res_voi,
+                    "MicroPrice": res_mp,
+                    "VPIN": res_vpin,
+                    "Absorption": res_abs,
+                },
+            )
+        else:
+            res_adaptive = SignalResult("AdaptiveML", 0.0, 0.0, 0.0, now_ms, {"enabled": False})
+
+        res_qdap = pre["QDAP"] if "QDAP" in pre else (self.signal_qdap.compute(book, trades, now_ms) if en_qdap else SignalResult("QDAP", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_mom = pre["MomentumExpansion"] if "MomentumExpansion" in pre else (self.signal_mom.compute(book, trades, now_ms) if en_mom else SignalResult("MomentumExpansion", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_convexity = pre["ConvexityCascade"] if "ConvexityCascade" in pre else (self.signal_convexity.compute(book, trades, now_ms) if en_convexity else SignalResult("ConvexityCascade", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_hedged = pre["HedgedConvexity"] if "HedgedConvexity" in pre else (self.signal_hedged.compute(book, trades, now_ms) if en_hedged else SignalResult("HedgedConvexity", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_qr = pre["QueueReplenishment"] if "QueueReplenishment" in pre else (self.signal_queue_replenishment.compute(book, trades, now_ms) if en_qr else SignalResult("QueueReplenishment", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_instant_fill = pre["InstantFill"] if "InstantFill" in pre else (self.signal_instant_fill.compute(book, trades, now_ms) if en_instant_fill else SignalResult("InstantFill", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_dynamic_spread = pre["DynamicSpread"] if "DynamicSpread" in pre else (self.signal_dynamic_spread.compute(book, trades, now_ms) if en_dynamic_spread else SignalResult("DynamicSpread", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+        res_stock_micro = pre["StockMicrostructure"] if "StockMicrostructure" in pre else (self.signal_stock_micro.compute(book, trades, now_ms) if en_stock_micro else SignalResult("StockMicrostructure", 0.0, 0.0, 0.0, now_ms, {"enabled": False}))
+
         res_adaptive.metadata["enabled"] = en_adaptive
         res_qdap.metadata["enabled"] = en_qdap
         res_mom.metadata["enabled"] = en_mom

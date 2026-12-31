@@ -16,10 +16,20 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    import orjson
+
+    def _fast_json_dumps_str(obj: Any) -> str:
+        return orjson.dumps(obj).decode("utf-8")
+
+except ImportError:
+    def _fast_json_dumps_str(obj: Any) -> str:
+        return json.dumps(obj)
+
 logger = logging.getLogger("SessionAuditor")
 
 
-@dataclass
+@dataclass(slots=True)
 class AuditableTrade:
     """Individual auditable trade record for a strategy."""
     trade_id: str
@@ -100,7 +110,7 @@ class AuditableTrade:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class LiveOrderAuditRecord:
     """Record of real order submitted to Hyperliquid exchange."""
     event_id: str
@@ -212,8 +222,15 @@ class SessionAuditor:
         self.live_order_events: List[LiveOrderAuditRecord] = []
         self.live_exchange_reconciliation: Optional[Dict[str, Any]] = None
 
-        # Track per-strategy CSV file handles to avoid reopening
+        # Track persistent open CSV/JSONL file handles to avoid per-order NTFS CreateFile/CloseHandle stalls
         self._strategy_csv_initialized: set = set()
+        self._master_csv_fh: Optional[Any] = None
+        self._master_csv_writer: Optional[csv.DictWriter] = None
+        self._live_orders_fh: Optional[Any] = None
+        self._live_orders_writer: Optional[csv.DictWriter] = None
+        self._jsonl_fh: Optional[Any] = None
+        self._strategy_fhs: Dict[str, Any] = {}
+        self._strategy_writers: Dict[str, csv.DictWriter] = {}
         self._initialized: bool = False
         self._status: str = "RUNNING"
 
@@ -388,27 +405,38 @@ class SessionAuditor:
 
         csv_row = trade.to_csv_row()
 
-        # 1. Append to Master CSV
+        # 1. Append to Master CSV via persistent open file handle
         try:
-            with open(self.master_csv_file, "a", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=CSV_TRADE_FIELDNAMES)
-                writer.writerow(csv_row)
+            if self._master_csv_fh is None or self._master_csv_fh.closed:
+                need_hdr = not os.path.exists(self.master_csv_file) or os.path.getsize(self.master_csv_file) == 0
+                self._master_csv_fh = open(self.master_csv_file, "a", newline="", encoding="utf-8")
+                self._master_csv_writer = csv.DictWriter(self._master_csv_fh, fieldnames=CSV_TRADE_FIELDNAMES)
+                if need_hdr:
+                    self._master_csv_writer.writeheader()
+            self._master_csv_writer.writerow(csv_row)
+            self._master_csv_fh.flush()
         except Exception as e:
             logger.error(f"Failed to append trade to {self.master_csv_file}: {e}")
 
-        # 2. Append to Strategy-Specific CSV
+        # 2. Append to Strategy-Specific CSV via persistent open file handle
         try:
             strat_csv = self._init_strategy_csv(strategy_name)
-            with open(strat_csv, "a", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=CSV_TRADE_FIELDNAMES)
-                writer.writerow(csv_row)
+            s_fh = self._strategy_fhs.get(strategy_name)
+            if s_fh is None or s_fh.closed:
+                s_fh = open(strat_csv, "a", newline="", encoding="utf-8")
+                self._strategy_fhs[strategy_name] = s_fh
+                self._strategy_writers[strategy_name] = csv.DictWriter(s_fh, fieldnames=CSV_TRADE_FIELDNAMES)
+            self._strategy_writers[strategy_name].writerow(csv_row)
+            s_fh.flush()
         except Exception as e:
             logger.error(f"Failed to append trade to strategy CSV: {e}")
 
-        # 3. Append to JSONL Audit Log
+        # 3. Append to JSONL Audit Log via persistent open file handle + fast orjson
         try:
-            with open(self.audit_jsonl_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(asdict(trade)) + "\n")
+            if self._jsonl_fh is None or self._jsonl_fh.closed:
+                self._jsonl_fh = open(self.audit_jsonl_file, "a", encoding="utf-8")
+            self._jsonl_fh.write(_fast_json_dumps_str(asdict(trade)) + "\n")
+            self._jsonl_fh.flush()
         except Exception as e:
             logger.error(f"Failed to append to JSONL {self.audit_jsonl_file}: {e}")
 
@@ -464,13 +492,20 @@ class SessionAuditor:
 
         self.live_order_events.append(rec)
 
-        # Append to live orders CSV
+        # Append to live orders CSV via persistent open file handle
         try:
-            with open(self.live_orders_csv_file, "a", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=CSV_LIVE_ORDER_FIELDNAMES)
-                writer.writerow(rec.to_csv_row())
+            if self._live_orders_fh is None or self._live_orders_fh.closed:
+                need_hdr = not os.path.exists(self.live_orders_csv_file) or os.path.getsize(self.live_orders_csv_file) == 0
+                self._live_orders_fh = open(self.live_orders_csv_file, "a", newline="", encoding="utf-8")
+                self._live_orders_writer = csv.DictWriter(self._live_orders_fh, fieldnames=CSV_LIVE_ORDER_FIELDNAMES)
+                if need_hdr:
+                    self._live_orders_writer.writeheader()
+            self._live_orders_writer.writerow(rec.to_csv_row())
+            self._live_orders_fh.flush()
         except Exception as e:
             logger.error(f"Failed to append to live orders CSV: {e}")
+
+        return rec
 
     def reconcile_live_exchange_fills(self, fills: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Reconciles real on-chain fills from Hyperliquid clearinghouse API with this session."""
@@ -780,8 +815,32 @@ class SessionAuditor:
 
         return self.report_markdown_file
 
+    def _close_open_handles(self) -> None:
+        """Flushes and closes all persistent CSV/JSONL file handles."""
+        for attr in ("_master_csv_fh", "_live_orders_fh", "_jsonl_fh"):
+            fh = getattr(self, attr, None)
+            if fh is not None and not fh.closed:
+                try:
+                    fh.flush()
+                    fh.close()
+                except Exception:
+                    pass
+            setattr(self, attr, None)
+        for s_fh in list(getattr(self, "_strategy_fhs", {}).values()):
+            if s_fh is not None and not s_fh.closed:
+                try:
+                    s_fh.flush()
+                    s_fh.close()
+                except Exception:
+                    pass
+        if hasattr(self, "_strategy_fhs"):
+            self._strategy_fhs.clear()
+        if hasattr(self, "_strategy_writers"):
+            self._strategy_writers.clear()
+
     def close_session(self) -> Optional[str]:
         """Closes session, generates final audit report, and finalizes manifest."""
+        self._close_open_handles()
         if not self._initialized and not self.trades and not self.live_order_events:
             return None
         self._ensure_initialized()

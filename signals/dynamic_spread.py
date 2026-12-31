@@ -23,6 +23,8 @@ from core.orderbook import OrderBook
 from core.trade_stream import TradeManager
 from signals.base import BaseSignal, SignalResult
 
+_DECAY_06_5 = (1.0, 0.6, 0.36, 0.216, 0.1296)
+
 
 class DynamicSpreadSignal(BaseSignal):
     """Adaptive Spread & Flow Scalper Alpha Signal with Variable Take-Profit Telemetry."""
@@ -162,15 +164,18 @@ class DynamicSpreadSignal(BaseSignal):
         # ---------------------------------------------------------------------
         buy_vol = 0.0
         sell_vol = 0.0
-        if trades is not None and hasattr(trades, "trades"):
+        if trades is not None:
             cutoff_ms = now_ms - int(self.flow_window_secs * 1000)
-            for tr in reversed(trades.trades):
-                if tr.timestamp_ms < cutoff_ms:
-                    break
-                if tr.side == "B":
-                    buy_vol += tr.size
-                elif tr.side == "A":
-                    sell_vol += tr.size
+            if hasattr(trades, "get_exact_cvd_since"):
+                _, buy_vol, sell_vol = trades.get_exact_cvd_since(cutoff_ms)
+            elif hasattr(trades, "trades"):
+                for tr in reversed(trades.trades):
+                    if tr.timestamp_ms < cutoff_ms:
+                        break
+                    if tr.side == "B":
+                        buy_vol += tr.size
+                    elif tr.side == "A":
+                        sell_vol += tr.size
 
         tot_vol = buy_vol + sell_vol
         cvd_delta = buy_vol - sell_vol
@@ -189,8 +194,14 @@ class DynamicSpreadSignal(BaseSignal):
         # ---------------------------------------------------------------------
         # 5. Multi-Level Decaying Depth Imbalance (S_wobi)
         # ---------------------------------------------------------------------
-        w_b = sum((0.6 ** k) * bids[k].sz for k in range(min(5, len(bids))))
-        w_a = sum((0.6 ** k) * asks[k].sz for k in range(min(5, len(asks))))
+        kb = min(5, len(bids))
+        ka = min(5, len(asks))
+        w_b = 0.0
+        for k in range(kb):
+            w_b += _DECAY_06_5[k] * bids[k].sz
+        w_a = 0.0
+        for k in range(ka):
+            w_a += _DECAY_06_5[k] * asks[k].sz
         s_wobi = (w_b - w_a) / max(w_b + w_a, 1e-9)
         s_wobi = max(-1.0, min(1.0, s_wobi))
 

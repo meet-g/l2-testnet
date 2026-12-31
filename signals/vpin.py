@@ -58,11 +58,13 @@ class VPINSignal(BaseSignal):
 
         if bucket_key != self._cached_bucket_key or self._cached_res is None:
             n = min(self.n_buckets, n_completed)
-            recent_buckets = list(trades.completed_buckets)[-n:]
-
-            total_abs_imbalance = sum(b.abs_imbalance for b in recent_buckets)
-            total_signed_imbalance = sum(b.buy_vol - b.sell_vol for b in recent_buckets)
-            total_vol = sum(b.total_vol for b in recent_buckets)
+            if hasattr(trades, "get_vpin_aggregates"):
+                total_abs_imbalance, total_signed_imbalance, total_vol = trades.get_vpin_aggregates(n)
+            else:
+                recent_buckets = list(trades.completed_buckets)[-n:]
+                total_abs_imbalance = sum(b.abs_imbalance for b in recent_buckets)
+                total_signed_imbalance = sum(b.buy_vol - b.sell_vol for b in recent_buckets)
+                total_vol = sum(b.total_vol for b in recent_buckets)
 
             if total_vol <= 0:
                 return SignalResult(name=self.name, score=0.0, raw_value=0.0, confidence=0.0, timestamp_ms=now_ms)

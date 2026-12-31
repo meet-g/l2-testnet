@@ -13,7 +13,7 @@ import numpy as np
 from ml.features import FEATURE_NAMES
 
 
-@dataclass
+@dataclass(slots=True)
 class PendingSample:
     sample_id: int
     timestamp_ms: int
@@ -65,6 +65,7 @@ class OnlineAdaptiveLearner:
                 self.weights[i] = priors.get(name, 0.0)
 
         self.bias: float = 0.0
+        self.last_pred_bps: float = 0.0
 
         # Pending observations awaiting forward return resolution
         self.pending_samples: Deque[PendingSample] = deque(maxlen=2000)
@@ -76,6 +77,11 @@ class OnlineAdaptiveLearner:
         self.correct_direction_count: int = 0
         self.recent_errors: Deque[float] = deque(maxlen=200)
         self.recent_hits: Deque[int] = deque(maxlen=200)
+        self._cached_update_seq: int = -1
+        self._cached_top_features: Dict[int, List[Tuple[str, float]]] = {}
+        self._cached_weights_dict: Dict[str, float] = self.get_feature_weights()
+        self._cached_hit_rate: float = 50.0
+        self._cached_mae_bps: float = 0.0
 
     def predict(self, features: np.ndarray) -> float:
         """Predicts forward return in basis points: y_hat = w . x + b."""
@@ -102,6 +108,7 @@ class OnlineAdaptiveLearner:
 
         # 2. Generate prediction for the current sample
         pred_bps = self.predict(features)
+        self.last_pred_bps = pred_bps
         pred_score = float(math.tanh(pred_bps / 0.75))
 
         # 3. Buffer current sample for future evaluation
@@ -160,31 +167,44 @@ class OnlineAdaptiveLearner:
 
             self.total_updates += 1
 
+    def _refresh_metric_caches(self) -> None:
+        if self._cached_update_seq == self.total_updates:
+            return
+        self._cached_update_seq = self.total_updates
+        self._cached_top_features.clear()
+        self._cached_weights_dict = {name: float(w) for name, w in zip(FEATURE_NAMES, self.weights)}
+        self._cached_hit_rate = (sum(self.recent_hits) / len(self.recent_hits) * 100.0) if self.recent_hits else 50.0
+        self._cached_mae_bps = (sum(self.recent_errors) / len(self.recent_errors)) if self.recent_errors else 0.0
+
     def get_feature_weights(self) -> Dict[str, float]:
         """Returns mapping of feature names to current learned weights."""
         return {name: float(w) for name, w in zip(FEATURE_NAMES, self.weights)}
 
     def get_top_features(self, top_k: int = 5) -> List[Tuple[str, float]]:
         """Returns top k most influential features sorted by absolute weight."""
+        self._refresh_metric_caches()
+        cached = self._cached_top_features.get(top_k)
+        if cached is not None:
+            return cached
         sorted_pairs = sorted(
             zip(FEATURE_NAMES, self.weights),
             key=lambda x: abs(x[1]),
             reverse=True,
         )
-        return [(name, float(w)) for name, w in sorted_pairs[:top_k]]
+        res = [(name, float(w)) for name, w in sorted_pairs[:top_k]]
+        self._cached_top_features[top_k] = res
+        return res
 
     def get_online_metrics(self) -> Dict[str, Any]:
         """Returns online learning performance statistics."""
-        hit_rate = (sum(self.recent_hits) / len(self.recent_hits) * 100.0) if self.recent_hits else 50.0
-        mae_bps = (sum(self.recent_errors) / len(self.recent_errors)) if self.recent_errors else 0.0
-
+        self._refresh_metric_caches()
         return {
             "total_updates": self.total_updates,
             "pending_samples": len(self.pending_samples),
-            "recent_hit_rate_pct": hit_rate,
-            "recent_mae_bps": mae_bps,
+            "recent_hit_rate_pct": self._cached_hit_rate,
+            "recent_mae_bps": self._cached_mae_bps,
             "bias": self.bias,
-            "weights": self.get_feature_weights(),
+            "weights": self._cached_weights_dict,
         }
 
     def save_weights(self, filepath: str) -> None:
@@ -212,6 +232,7 @@ class OnlineAdaptiveLearner:
                 if name in loaded_w:
                     self.weights[i] = loaded_w[name]
             self.bias = float(payload.get("bias", 0.0))
+            self._cached_update_seq = -1
             return True
         except Exception:
             return False

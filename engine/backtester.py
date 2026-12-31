@@ -17,7 +17,7 @@ from scipy import stats
 from config import BacktestConfig, MarketConfig, NEW_EXECUTION_STRATEGIES, LEGACY_SCALPING_STRATEGIES
 
 
-@dataclass
+@dataclass(slots=True)
 class TradeRecord:
     strategy_name: str
     entry_time_ms: int
@@ -75,7 +75,7 @@ class StrategyState:
         return self.cash_usd + unrealized
 
 
-@dataclass
+@dataclass(slots=True)
 class SignalObservation:
     timestamp_ms: int
     price: float
@@ -148,8 +148,12 @@ class EdgeEvaluator:
             for s in self.strategy_names
         }
 
-        # Buffer for forward return IC tracking
+        # Buffer for forward return IC tracking + per-horizon O(1) FIFO maturation queues
         self.observations: Deque[SignalObservation] = deque(maxlen=2000)
+        self._horizon_queues: Dict[int, Deque[SignalObservation]] = {
+            h: deque(maxlen=2000) for h in self.bt_cfg.horizons_seconds
+        }
+        self._metrics_cache: Dict[Tuple[str, int], Tuple[int, Any, Dict[str, Any]]] = {}
 
         # Evaluations per horizon: signal_key -> horizon_secs -> list of (sig_val, return)
         unique_signals = set(sig_k for sig_k, _ in self.strategy_defs.values())
@@ -217,6 +221,14 @@ class EdgeEvaluator:
                 signals=signals.copy(),
             )
             self.observations.append(obs)
+            if len(self._horizon_queues) != len(self.bt_cfg.horizons_seconds):
+                self._horizon_queues = {
+                    h: deque(o for o in self.observations if h not in o.evaluated_horizons)
+                    for h in self.bt_cfg.horizons_seconds
+                }
+            else:
+                for q in self._horizon_queues.values():
+                    q.append(obs)
             self._update_forward_returns(timestamp_ms, mid_price)
 
         # 3. Update rolling 3-minute price amplitude (volatility in bps)
@@ -250,27 +262,38 @@ class EdgeEvaluator:
         self._update_paper_trading(timestamp_ms, mid_price, best_bid, best_ask, signals, confidences)
 
     def _update_forward_returns(self, current_time_ms: int, current_price: float) -> None:
-        """Matches past observations with current price once horizon elapses."""
-        num_horizons = len(self.bt_cfg.horizons_seconds)
-        # Prune fully evaluated observations from the front of the queue
+        """Matches past observations with current price in amortized O(1) per horizon using FIFO maturation queues."""
+        horizons = self.bt_cfg.horizons_seconds
+        num_horizons = len(horizons)
+        if num_horizons == 0:
+            return
+
+        eval_data = self.eval_data
+        for h in horizons:
+            q = self._horizon_queues.get(h)
+            if not q:
+                continue
+            h_ms = h * 1000
+            while q:
+                obs = q[0]
+                if (current_time_ms - obs.timestamp_ms) < h_ms:
+                    break
+                q.popleft()
+                if h in obs.evaluated_horizons:
+                    continue
+                obs.evaluated_horizons.add(h)
+                fwd_return = (current_price - obs.price) / obs.price
+                pair_base = fwd_return
+                for s_name, s_val in obs.signals.items():
+                    s_dict = eval_data.get(s_name)
+                    if s_dict is not None:
+                        h_deque = s_dict.get(h)
+                        if h_deque is not None:
+                            h_deque.append((s_val, pair_base))
+
+        # Prune fully evaluated observations from the front of the master queue
         while self.observations and len(self.observations[0].evaluated_horizons) >= num_horizons:
             self.observations.popleft()
-
-        for obs in self.observations:
-            if len(obs.evaluated_horizons) >= num_horizons:
-                continue
-
-            elapsed_secs = (current_time_ms - obs.timestamp_ms) / 1000.0
-            if elapsed_secs < 1.0:
-                continue
-
-            for h in self.bt_cfg.horizons_seconds:
-                if elapsed_secs >= h and h not in obs.evaluated_horizons:
-                    obs.evaluated_horizons.add(h)
-                    fwd_return = (current_price - obs.price) / obs.price
-                    for s_name, s_val in obs.signals.items():
-                        if s_name in self.eval_data and h in self.eval_data[s_name]:
-                            self.eval_data[s_name][h].append((s_val, fwd_return))
 
     def _update_paper_trading(
         self,
@@ -1129,15 +1152,22 @@ class EdgeEvaluator:
             signal_key = self.strategy_defs[strategy_or_signal_name][0]
 
         pairs = self.eval_data.get(signal_key, {}).get(horizon_secs, [])
-        if len(pairs) < 5:
+        n_pairs = len(pairs)
+        if n_pairs < 5:
             return {
-                "samples": len(pairs),
+                "samples": n_pairs,
                 "ic": 0.0,
                 "rank_ic": 0.0,
                 "t_stat": 0.0,
                 "p_val": 1.0,
                 "hit_rate": 50.0,
             }
+
+        cache_key = (signal_key, horizon_secs)
+        last_pair = pairs[-1]
+        cached = self._metrics_cache.get(cache_key)
+        if cached is not None and cached[0] == n_pairs and cached[1] == last_pair:
+            return cached[2]
 
         sigs = np.array([p[0] for p in pairs])
         rets = np.array([p[1] for p in pairs])
@@ -1164,14 +1194,16 @@ class EdgeEvaluator:
         else:
             ic, rank_ic, t_stat, p_val = 0.0, 0.0, 0.0, 1.0
 
-        return {
-            "samples": len(pairs),
+        res = {
+            "samples": n_pairs,
             "ic": float(ic),
             "rank_ic": float(rank_ic),
             "t_stat": float(t_stat),
             "p_val": float(p_val),
             "hit_rate": float(hit_rate),
         }
+        self._metrics_cache[cache_key] = (n_pairs, last_pair, res)
+        return res
 
     def get_strategy_performance(self, strategy_name: str, current_price: float) -> Dict[str, Any]:
         """Computes comprehensive paper-trading performance metrics."""

@@ -9,7 +9,7 @@ from core.orderbook import OrderBook
 from core.trade_stream import TradeManager
 
 
-@dataclass
+@dataclass(slots=True)
 class SignalResult:
     name: str
     score: float  # Normalized direction & conviction: range [-1.0, 1.0]. Positive = Bullish, Negative = Bearish

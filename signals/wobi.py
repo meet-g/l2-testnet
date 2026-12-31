@@ -4,7 +4,7 @@ import math
 import time
 from typing import Optional
 
-from core.orderbook import OrderBook
+from core.orderbook import OrderBook, get_exp_weights
 from core.trade_stream import TradeManager
 from signals.base import BaseSignal, SignalResult
 
@@ -59,10 +59,13 @@ class WOBISignal(BaseSignal):
             (sum(b.sz for b in book.bids[:n_levels]) + sum(a.sz for a in book.asks[:n_levels])) / (2.0 * n_levels) if n_levels > 0 else 0.0
         )
         whale_sz = max(self.whale_min_sz, avg_level_depth * 3.0)
+        weights = get_exp_weights(self.decay_lambda, n_levels)
+        bids = book.bids
+        asks = book.asks
         for i in range(n_levels):
-            w = math.exp(-self.decay_lambda * i)
-            b_lvl = book.bids[i]
-            a_lvl = book.asks[i]
+            w = weights[i]
+            b_lvl = bids[i]
+            a_lvl = asks[i]
 
             # Anti-spoofing heuristic: If a level is dominated by 1 single order of huge size, penalize weight
             b_density_factor = 1.0

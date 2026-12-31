@@ -190,11 +190,18 @@ class StockMicrostructureSignal(BaseSignal):
             + self.w_voi * s_voi
             + self.w_cvd * s_cvd
         )
-        composite = float(np.clip(composite, -1.0, 1.0))
+        if composite > 1.0:
+            composite = 1.0
+        elif composite < -1.0:
+            composite = -1.0
 
         # Confidence: High when microprice drift and D5 depth imbalance agree
         agreement = 1.0 if (s_micro * s_d5 > 0) else 0.5
-        conf = float(np.clip(0.35 + 0.35 * abs(composite) + 0.30 * agreement, 0.0, 1.0))
+        conf = 0.35 + 0.35 * abs(composite) + 0.30 * agreement
+        if conf > 1.0:
+            conf = 1.0
+        elif conf < 0.0:
+            conf = 0.0
 
         return SignalResult(
             name=self.name,

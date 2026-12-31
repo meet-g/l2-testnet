@@ -18,6 +18,12 @@ os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
 from typing import Any, Dict, Optional
 
+try:
+    import orjson
+    _fast_json_loads = orjson.loads
+except ImportError:
+    _fast_json_loads = json.loads
+
 if sys.platform == "win32":
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -31,7 +37,10 @@ import requests
 import websockets
 
 from config import AppConfig
+from core.fast_signing import install_fast_signing
 from core.orderbook import OrderBook
+
+install_fast_signing()
 from core.trade_stream import TradeManager
 from engine.backtester import EdgeEvaluator
 from engine.data_collector import L2DataRecorder, L2ReplayEngine
@@ -75,7 +84,7 @@ class L2EngineRunner:
                 or (hasattr(strat_mgr, "scalping_strategies") and any(s.enabled for s in getattr(strat_mgr, "scalping_strategies", {}).values()))
                 or getattr(strat_mgr, "program_name", "") == "scalper"
             )
-            self.enable_fast_ws = bool(is_scalping)
+            self.enable_fast_ws = bool(is_scalping or self.live_orders)
         self.fast_ws_task: Optional[asyncio.Task] = None
 
         if warmup_secs is not None:
@@ -210,108 +219,190 @@ class L2EngineRunner:
         if self.recorder:
             self.recorder.close()
 
+    def _resolve_live_strategy_and_signal(
+        self,
+        now_ms: int,
+        scores: Dict[str, float],
+        confidences: Dict[str, float],
+    ) -> tuple[str, float, float]:
+        """Resolves active strategy, signal score, and confidence for LiveOrderExecutor."""
+        # 1. If holding an active position, preserve the owning strategy
+        if abs(self.live_executor.cached_position) > 1e-6:
+            if not self.live_executor.position_strategy or self.live_executor.position_strategy == "all":
+                active_name = self.config.strategies.get_effective_live_strategy()
+                en_defs = self.config.strategies.get_enabled_strategy_defs()
+                self.live_executor.position_strategy = (
+                    active_name
+                    if (active_name != "all" and self.config.strategies.get_strategy(active_name))
+                    else (list(en_defs.keys())[0] if en_defs else "Hedged_Convexity")
+                )
+            strat_to_use = self.live_executor.position_strategy
+            active_strat = self.config.strategies.get_strategy(strat_to_use)
+            sig_score = scores.get(active_strat.signal_key, 0.0) if active_strat else 0.0
+            sig_conf = confidences.get(active_strat.signal_key, 0.0) if active_strat else 0.0
+            return strat_to_use, sig_score, sig_conf
+
+        # 2. If an entry order is resting on the book, preserve its owning strategy
+        if self.live_executor.active_order and self.live_executor.active_order.get("strategy_name"):
+            strat_to_use = self.live_executor.active_order.get("strategy_name")
+            active_strat = self.config.strategies.get_strategy(strat_to_use)
+            sig_score = scores.get(active_strat.signal_key, 0.0) if active_strat else 0.0
+            sig_conf = confidences.get(active_strat.signal_key, 0.0) if active_strat else 0.0
+            return strat_to_use, sig_score, sig_conf
+
+        # 3. When completely flat with no resting order, dispatch across enabled strategies
+        active_name = self.config.strategies.get_effective_live_strategy()
+        active_strat = self.config.strategies.get_strategy(active_name) if active_name != "all" else None
+        en_defs = self.config.strategies.get_enabled_strategy_defs()
+
+        if active_strat and active_strat.enabled and active_name != "all":
+            strat_to_use = active_name
+            sig_score = scores.get(active_strat.signal_key, 0.0)
+            sig_conf = confidences.get(active_strat.signal_key, 0.0)
+            if active_strat.min_confidence is not None and sig_conf < active_strat.min_confidence:
+                sig_score = 0.0
+            return strat_to_use, sig_score, sig_conf
+
+        best_excess = -1.0
+        fallback_name = (
+            active_name
+            if (active_strat and active_strat.enabled)
+            else (list(en_defs.keys())[0] if en_defs else "Hedged_Convexity")
+        )
+        fallback_strat = self.config.strategies.get_strategy(fallback_name)
+        strat_to_use = fallback_name
+        sig_score = scores.get(fallback_strat.signal_key, 0.0) if fallback_strat else 0.0
+        sig_conf = confidences.get(fallback_strat.signal_key, 0.0) if fallback_strat else 0.0
+
+        now_sec = now_ms / 1000.0
+        last_loss_t = getattr(self.live_executor, "last_loss_exit_time", 0.0)
+        for s_name in en_defs.keys():
+            s_def = self.config.strategies.get_strategy(s_name)
+            if not s_def:
+                continue
+            loss_cd = getattr(s_def, "loss_cooldown_secs", 30) or 30
+            if (now_sec - last_loss_t) < loss_cd:
+                continue
+            s_score = scores.get(s_def.signal_key, 0.0)
+            s_conf = confidences.get(s_def.signal_key, 0.0)
+            if s_def.min_confidence is not None and s_conf < s_def.min_confidence:
+                continue
+            threshold = s_def.entry_threshold
+            excess = abs(s_score) - threshold
+            if excess >= 0 and excess > best_excess:
+                best_excess = excess
+                sig_score = s_score
+                sig_conf = s_conf
+                strat_to_use = s_name
+        return strat_to_use, sig_score, sig_conf
+
+    def _get_live_required_signal_keys(self) -> set[str]:
+        """Returns the minimal set of signal keys needed immediately by LiveOrderExecutor on this tick."""
+        keys: set[str] = set()
+        if not self.live_executor:
+            return keys
+        if abs(self.live_executor.cached_position) > 1e-6 and self.live_executor.position_strategy and self.live_executor.position_strategy != "all":
+            st = self.config.strategies.get_strategy(self.live_executor.position_strategy)
+            if st:
+                keys.add(st.signal_key)
+                return keys
+        elif self.live_executor.active_order and self.live_executor.active_order.get("strategy_name"):
+            st = self.config.strategies.get_strategy(self.live_executor.active_order["strategy_name"])
+            if st:
+                keys.add(st.signal_key)
+                return keys
+        active_name = self.config.strategies.get_effective_live_strategy()
+        active_strat = self.config.strategies.get_strategy(active_name) if active_name != "all" else None
+        if active_strat and active_strat.enabled and active_name != "all":
+            keys.add(active_strat.signal_key)
+            return keys
+        for s_name in self.config.strategies.get_enabled_strategy_defs().keys():
+            st = self.config.strategies.get_strategy(s_name)
+            if st:
+                keys.add(st.signal_key)
+        return keys
+
     def _evaluate_signals(self) -> None:
-        """Evaluates composite alpha and triggers paper trading evaluator and live order executor (<0.1ms local compute)."""
+        """Evaluates alpha with LIVE-FIRST execution priority (<25us tick-to-order fast path), then updates paper evaluator."""
         if not self.book.is_valid:
             return
 
         now_ms = int(time.time() * 1000)
         self._last_eval_time = now_ms / 1000.0
+        best_bid = self.book.best_bid
+        best_ask = self.book.best_ask
+        mid_price = (best_bid + best_ask) * 0.5
+        spread = best_ask - best_bid
 
-        # Compute composite alpha
-        res = self.alpha_model.compute(self.book, self.trades, now_ms)
+        precomputed_single: Dict[str, Any] = {}
+        live_dispatched = False
+
+        # FAST-PATH PRIORITY: Compute ONLY the active live strategy signal(s) and dispatch live order FIRST,
+        # completely bypassing all unused sub-signals and paper-trading simulator latency on the critical path!
+        if (
+            self.live_executor
+            and hasattr(self.alpha_model, "compute_single")
+            and type(self.alpha_model.compute).__name__ == "method"
+        ):
+            needed_keys = self._get_live_required_signal_keys()
+            if needed_keys and "CompositeAlpha" not in needed_keys:
+                fast_scores: Dict[str, float] = {}
+                fast_confs: Dict[str, float] = {}
+                for k in needed_keys:
+                    s_res = self.alpha_model.compute_single(k, self.book, self.trades, now_ms)
+                    if s_res is not None:
+                        precomputed_single[k] = s_res
+                        fast_scores[k] = s_res.score
+                        fast_confs[k] = s_res.confidence
+                strat_to_use, sig_score, sig_conf = self._resolve_live_strategy_and_signal(now_ms, fast_scores, fast_confs)
+                self.live_executor.strategy_name = strat_to_use
+                self.live_executor.on_signal_update(
+                    signal_score=sig_score,
+                    best_bid=best_bid,
+                    best_ask=best_ask,
+                    spread=spread,
+                    scores=fast_scores,
+                    confidence=sig_conf,
+                    confidences=fast_confs,
+                )
+                live_dispatched = True
+
+        # Compute full composite alpha (reusing precomputed live signals so zero work is duplicated)
+        if precomputed_single:
+            res = self.alpha_model.compute(self.book, self.trades, now_ms, precomputed_single=precomputed_single)
+        else:
+            res = self.alpha_model.compute(self.book, self.trades, now_ms)
         sub_sigs = res.metadata.get("sub_signals", {})
         self.latest_display_signals = {**sub_sigs, "Composite": res}
 
-        # Extract score and confidence dictionaries
         scores = {name: sig.score for name, sig in sub_sigs.items()}
         scores["CompositeAlpha"] = res.score
         confidences = {name: getattr(sig, "confidence", 0.0) for name, sig in sub_sigs.items()}
         confidences["CompositeAlpha"] = getattr(res, "confidence", 0.0)
 
-        # Feed edge evaluator & paper trading simulator
-        self.evaluator.record_step(
-            timestamp_ms=now_ms,
-            mid_price=self.book.mid_price,
-            best_bid=self.book.best_bid,
-            best_ask=self.book.best_ask,
-            signals=scores,
-            confidences=confidences,
-        )
-
-        # Feed live order executor if enabled
-        if self.live_executor:
-            # 1. If holding an active position, preserve the owning strategy
-            if abs(self.live_executor.cached_position) > 1e-6:
-                if not self.live_executor.position_strategy or self.live_executor.position_strategy == "all":
-                    active_name = self.config.strategies.get_effective_live_strategy()
-                    en_defs = self.config.strategies.get_enabled_strategy_defs()
-                    self.live_executor.position_strategy = active_name if (active_name != "all" and self.config.strategies.get_strategy(active_name)) else (list(en_defs.keys())[0] if en_defs else "Hedged_Convexity")
-                strat_to_use = self.live_executor.position_strategy
-                active_strat = self.config.strategies.get_strategy(strat_to_use)
-                sig_score = scores.get(active_strat.signal_key, 0.0) if active_strat else 0.0
-                sig_conf = confidences.get(active_strat.signal_key, 0.0) if active_strat else 0.0
-            # 2. If an entry order is resting on the book, preserve its owning strategy
-            elif self.live_executor.active_order and self.live_executor.active_order.get("strategy_name"):
-                strat_to_use = self.live_executor.active_order.get("strategy_name")
-                active_strat = self.config.strategies.get_strategy(strat_to_use)
-                sig_score = scores.get(active_strat.signal_key, 0.0) if active_strat else 0.0
-                sig_conf = confidences.get(active_strat.signal_key, 0.0) if active_strat else 0.0
-            # 3. When completely flat with no resting order, dispatch across enabled strategies
-            else:
-                active_name = self.config.strategies.get_effective_live_strategy()
-                active_strat = self.config.strategies.get_strategy(active_name) if active_name != "all" else None
-                en_defs = self.config.strategies.get_enabled_strategy_defs()
-
-                # If a single dedicated strategy is explicitly targeted (and not "all" or multi-strategy dispatch)
-                if active_strat and active_strat.enabled and active_name != "all":
-                    strat_to_use = active_name
-                    sig_score = scores.get(active_strat.signal_key, 0.0)
-                    sig_conf = confidences.get(active_strat.signal_key, 0.0)
-                    if active_strat.min_confidence is not None and sig_conf < active_strat.min_confidence:
-                        sig_score = 0.0
-                else:
-                    # Dynamic multi-strategy dispatch across all enabled strategies
-                    # Find candidate with highest conviction exceeding its entry threshold
-                    best_excess = -1.0
-                    fallback_name = active_name if (active_strat and active_strat.enabled) else (list(en_defs.keys())[0] if en_defs else "Hedged_Convexity")
-                    fallback_strat = self.config.strategies.get_strategy(fallback_name)
-                    strat_to_use = fallback_name
-                    sig_score = scores.get(fallback_strat.signal_key, 0.0) if fallback_strat else 0.0
-                    sig_conf = confidences.get(fallback_strat.signal_key, 0.0) if fallback_strat else 0.0
-
-                    now_sec = now_ms / 1000.0
-                    last_loss_t = getattr(self.live_executor, "last_loss_exit_time", 0.0)
-                    for s_name in en_defs.keys():
-                        s_def = self.config.strategies.get_strategy(s_name)
-                        if not s_def:
-                            continue
-                        # Loss cooldown guardrail: skip strategy if in post-loss cooldown
-                        loss_cd = getattr(s_def, "loss_cooldown_secs", 30) or 30
-                        if (now_sec - last_loss_t) < loss_cd:
-                            continue
-                        s_score = scores.get(s_def.signal_key, 0.0)
-                        s_conf = confidences.get(s_def.signal_key, 0.0)
-                        if s_def.min_confidence is not None and s_conf < s_def.min_confidence:
-                            continue
-                        threshold = s_def.entry_threshold
-                        excess = abs(s_score) - threshold
-                        if excess >= 0 and excess > best_excess:
-                            best_excess = excess
-                            sig_score = s_score
-                            sig_conf = s_conf
-                            strat_to_use = s_name
-
+        # If live executor uses CompositeAlpha directly, still dispatch live order BEFORE paper simulator
+        if self.live_executor and not live_dispatched:
+            strat_to_use, sig_score, sig_conf = self._resolve_live_strategy_and_signal(now_ms, scores, confidences)
             self.live_executor.strategy_name = strat_to_use
             self.live_executor.on_signal_update(
                 signal_score=sig_score,
-                best_bid=self.book.best_bid,
-                best_ask=self.book.best_ask,
-                spread=self.book.spread,
+                best_bid=best_bid,
+                best_ask=best_ask,
+                spread=spread,
                 scores=scores,
                 confidence=sig_conf,
                 confidences=confidences,
             )
+
+        # Feed background edge evaluator & paper trading simulator AFTER live order dispatch
+        self.evaluator.record_step(
+            timestamp_ms=now_ms,
+            mid_price=mid_price,
+            best_bid=best_bid,
+            best_ask=best_ask,
+            signals=scores,
+            confidences=confidences,
+        )
 
     def _get_eval_throttle_secs(self) -> float:
         """Determines the signal evaluation throttle interval based on active strategy category.
@@ -353,7 +444,7 @@ class L2EngineRunner:
     async def _handle_message(self, raw_msg: str) -> None:
         """Processes an incoming WebSocket message from the normal full-depth Hyperliquid feed."""
         try:
-            msg = json.loads(raw_msg)
+            msg = _fast_json_loads(raw_msg)
         except Exception:
             return
 
@@ -365,22 +456,18 @@ class L2EngineRunner:
         if not channel or not data:
             return
 
-        # Record event on normal connection for clean, unskewed full-depth data gathering and storing
-        if self.recorder:
-            self.recorder.record_event(channel, data)
-
         if channel == "l2Book":
             self.book.update_from_raw(data, is_fast=False)
             if self.book.is_valid and self._first_valid_book_time is None:
                 self._first_valid_book_time = time.time()
-            # FAST-PATH: Strategy-adaptive event-driven signal evaluation (<0.1ms local latency)
+            # FAST-PATH: Dispatch live order evaluation BEFORE disk recording I/O
             if self._should_evaluate_signals():
                 self._evaluate_signals()
 
         elif channel == "trades":
             if isinstance(data, list):
                 self.trades.process_raw_trades(data)
-                # FAST-PATH: Strategy-adaptive event-driven signal evaluation on incoming trade ticks
+                # FAST-PATH: Dispatch live order evaluation BEFORE disk recording I/O
                 if self._should_evaluate_signals():
                     self._evaluate_signals()
 
@@ -391,6 +478,10 @@ class L2EngineRunner:
             if self.live_executor:
                 self.live_executor.handle_user_fill_event(data)
 
+        # Record event on normal connection AFTER hot-path execution so disk writes never add wire latency
+        if self.recorder:
+            self.recorder.record_event(channel, data)
+
     async def _handle_fast_l2_message(self, raw_msg: str) -> None:
         """Processes high-frequency orderbook ticks from the sidecar fast WebSocket.
         
@@ -398,7 +489,7 @@ class L2EngineRunner:
         DOES NOT record to self.recorder, ensuring stored historical data remains unskewed and full-depth.
         """
         try:
-            msg = json.loads(raw_msg)
+            msg = _fast_json_loads(raw_msg)
         except Exception:
             return
 
@@ -457,11 +548,8 @@ class L2EngineRunner:
 
                     try:
                         while self.is_running:
-                            try:
-                                msg = await asyncio.wait_for(fast_ws.recv(), timeout=0.5)
-                                await self._handle_fast_l2_message(msg)
-                            except asyncio.TimeoutError:
-                                pass
+                            msg = await fast_ws.recv()
+                            await self._handle_fast_l2_message(msg)
                     finally:
                         ping_task.cancel()
 
@@ -621,31 +709,34 @@ class L2EngineRunner:
                                     }
                                     await ws.send(json.dumps(sub_macro))
 
-                                # Launch application-level ping heartbeat
+                                # Launch application-level ping heartbeat and decoupled UI/telemetry worker
                                 ping_task = asyncio.create_task(_ping_heartbeat(ws))
 
-                                try:
+                                async def _ui_worker(active_ws):
+                                    nonlocal last_ui_render_time
                                     while self.is_running:
                                         if stop_event.is_set() or (self.web_server and self.web_server.server and self.web_server.server.should_exit):
                                             self.is_running = False
+                                            try:
+                                                await active_ws.close()
+                                            except Exception:
+                                                pass
                                             break
                                         if duration_secs and (time.time() - start_time) >= duration_secs:
+                                            self.is_running = False
+                                            try:
+                                                await active_ws.close()
+                                            except Exception:
+                                                pass
                                             break
-                                        try:
-                                            msg = await asyncio.wait_for(ws.recv(), timeout=0.1)
-                                            await self._handle_message(msg)
-                                        except asyncio.TimeoutError:
-                                            pass
-
                                         now_t = time.time()
                                         if (now_t - last_ui_render_time) >= 0.25:
                                             last_ui_render_time = now_t
-                                            display_signals = self.latest_display_signals
                                             live.update(
                                                 self.dashboard.render(
                                                     self.book,
                                                     self.trades,
-                                                    display_signals,
+                                                    self.latest_display_signals,
                                                     self.evaluator,
                                                     network=network_name,
                                                     warmup_remaining_secs=self.warmup_remaining_secs,
@@ -661,8 +752,16 @@ class L2EngineRunner:
                                                 self.evaluator,
                                                 network=network_name,
                                             )
+                                        await asyncio.sleep(0.05)
+
+                                ui_task = asyncio.create_task(_ui_worker(ws))
+                                try:
+                                    while self.is_running:
+                                        msg = await ws.recv()
+                                        await self._handle_message(msg)
                                 finally:
                                     ping_task.cancel()
+                                    ui_task.cancel()
 
                         except (asyncio.CancelledError, KeyboardInterrupt):
                             self.is_running = False
@@ -725,19 +824,23 @@ class L2EngineRunner:
                                 await ws.send(json.dumps(sub_macro))
 
                             ping_task = asyncio.create_task(_ping_heartbeat(ws))
-                            try:
+
+                            async def _headless_telemetry_worker(active_ws):
                                 while self.is_running:
                                     if stop_event.is_set() or (self.web_server and self.web_server.server and self.web_server.server.should_exit):
                                         self.is_running = False
+                                        try:
+                                            await active_ws.close()
+                                        except Exception:
+                                            pass
                                         break
                                     if duration_secs and (time.time() - start_time) >= duration_secs:
+                                        self.is_running = False
+                                        try:
+                                            await active_ws.close()
+                                        except Exception:
+                                            pass
                                         break
-                                    try:
-                                        msg = await asyncio.wait_for(ws.recv(), timeout=0.5)
-                                        await self._handle_message(msg)
-                                    except asyncio.TimeoutError:
-                                        pass
-
                                     if self.web_server and self.book.is_valid and self.web_server.broadcaster.should_broadcast(time.time()):
                                         await self.web_server.emit_telemetry(
                                             self.book,
@@ -746,8 +849,16 @@ class L2EngineRunner:
                                             self.evaluator,
                                             network=network_name,
                                         )
+                                    await asyncio.sleep(0.05)
+
+                            telemetry_task = asyncio.create_task(_headless_telemetry_worker(ws))
+                            try:
+                                while self.is_running:
+                                    msg = await ws.recv()
+                                    await self._handle_message(msg)
                             finally:
                                 ping_task.cancel()
+                                telemetry_task.cancel()
 
                     except (asyncio.CancelledError, KeyboardInterrupt):
                         self.is_running = False

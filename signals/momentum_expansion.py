@@ -9,7 +9,7 @@ from collections import deque
 import math
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from core.orderbook import OrderBook
+from core.orderbook import OrderBook, get_exp_weights
 from core.trade_stream import TradeManager
 from signals.base import BaseSignal, SignalResult
 from signals.absorption import AbsorptionSignal
@@ -105,10 +105,11 @@ class MomentumExpansionSignal(BaseSignal):
 
         # B. Multi-Level Decayed Depth Imbalance (Up to 25 levels)
         k_levels = min(25, n_bids, n_asks)
+        weights = get_exp_weights(self.decay_lambda, k_levels)
         w_bids = 0.0
         w_asks = 0.0
         for i in range(k_levels):
-            w = math.exp(-self.decay_lambda * i)
+            w = weights[i]
             w_bids += bids[i].sz * w
             w_asks += asks[i].sz * w
         denom_w = w_bids + w_asks

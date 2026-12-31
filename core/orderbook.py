@@ -9,6 +9,20 @@ import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 
+_EXP_WEIGHTS_CACHE: Dict[Tuple[float, int], Tuple[float, ...]] = {}
+
+
+def get_exp_weights(decay_lambda: float, n_levels: int) -> Tuple[float, ...]:
+    """Returns precomputed exponential decay weights tuple (exp(-decay_lambda * i) for i in range(n_levels))."""
+    key = (decay_lambda, n_levels)
+    weights = _EXP_WEIGHTS_CACHE.get(key)
+    if weights is None:
+        weights = tuple(math.exp(-decay_lambda * i) for i in range(n_levels))
+        if len(_EXP_WEIGHTS_CACHE) < 256:
+            _EXP_WEIGHTS_CACHE[key] = weights
+    return weights
+
+
 @dataclass(slots=True)
 class L2Level:
     px: float
@@ -121,21 +135,35 @@ class OrderBook:
             return
 
         raw_bids, raw_asks = levels[0], levels[1]
-        timestamp = raw_data.get("time", int(time.time() * 1000))
+        timestamp = raw_data.get("time")
+        if timestamp is None:
+            timestamp = int(time.time() * 1000)
 
-        # Parse bids (Hyperliquid feed is pre-sorted descending)
+        _L2Level = L2Level
+        _float = float
+        _int = int
+
+        # Parse bids via C-speed LIST_APPEND comprehension (Hyperliquid feed is pre-sorted descending)
         parsed_bids = [
-            L2Level(float(l["px"]), float(l["sz"]), int(l.get("n", 1)))
+            _L2Level(_float(l["px"]), _float(l["sz"]), _int(l["n"]) if "n" in l else 1)
             for l in raw_bids
         ]
-        parsed_bids.sort(key=lambda x: x.px, reverse=True)
+        nb = len(parsed_bids)
+        for i in range(nb - 1):
+            if parsed_bids[i].px < parsed_bids[i + 1].px:
+                parsed_bids.sort(key=lambda x: x.px, reverse=True)
+                break
 
-        # Parse asks (Hyperliquid feed is pre-sorted ascending)
+        # Parse asks via C-speed LIST_APPEND comprehension (Hyperliquid feed is pre-sorted ascending)
         parsed_asks = [
-            L2Level(float(l["px"]), float(l["sz"]), int(l.get("n", 1)))
+            _L2Level(_float(l["px"]), _float(l["sz"]), _int(l["n"]) if "n" in l else 1)
             for l in raw_asks
         ]
-        parsed_asks.sort(key=lambda x: x.px)
+        na = len(parsed_asks)
+        for i in range(na - 1):
+            if parsed_asks[i].px > parsed_asks[i + 1].px:
+                parsed_asks.sort(key=lambda x: x.px)
+                break
 
         # Only treat as macro if explicitly requested via is_macro=True
         if is_macro:
@@ -177,41 +205,49 @@ class OrderBook:
 
     @property
     def is_valid(self) -> bool:
-        return (
-            len(self.bids) > 0
-            and len(self.asks) > 0
-            and self.bids[0].px < self.asks[0].px
-        )
+        bids = self.bids
+        asks = self.asks
+        return bool(bids and asks and bids[0].px < asks[0].px)
 
     @property
     def best_bid(self) -> float:
-        return self.bids[0].px if self.bids else 0.0
+        bids = self.bids
+        return bids[0].px if bids else 0.0
 
     @property
     def best_bid_sz(self) -> float:
-        return self.bids[0].sz if self.bids else 0.0
+        bids = self.bids
+        return bids[0].sz if bids else 0.0
 
     @property
     def best_bid_n(self) -> int:
-        return self.bids[0].n if self.bids else 0
+        bids = self.bids
+        return bids[0].n if bids else 0
 
     @property
     def best_ask(self) -> float:
-        return self.asks[0].px if self.asks else 0.0
+        asks = self.asks
+        return asks[0].px if asks else 0.0
 
     @property
     def best_ask_sz(self) -> float:
-        return self.asks[0].sz if self.asks else 0.0
+        asks = self.asks
+        return asks[0].sz if asks else 0.0
 
     @property
     def best_ask_n(self) -> int:
-        return self.asks[0].n if self.asks else 0
+        asks = self.asks
+        return asks[0].n if asks else 0
 
     @property
     def mid_price(self) -> float:
-        if not self.is_valid:
+        bids = self.bids
+        asks = self.asks
+        if not bids or not asks:
             return 0.0
-        return (self.best_bid + self.best_ask) / 2.0
+        bb = bids[0].px
+        ba = asks[0].px
+        return (bb + ba) * 0.5 if bb < ba else 0.0
 
     @property
     def notional_scale(self) -> float:
@@ -220,22 +256,35 @@ class OrderBook:
         Anchors size and depth thresholds (whales, liquidity holes, queue depletion)
         to equivalent USD notional value across any asset (e.g. HYPE, ETH, SOL).
         """
-        if self.coin.upper() == "BTC" or self.mid_price <= 0:
+        if self.coin.upper() == "BTC":
             return 1.0
-        return 85000.0 / max(self.mid_price, 1e-4)
+        mid = self.mid_price
+        if mid <= 0.0:
+            return 1.0
+        return 85000.0 / (mid if mid > 1e-4 else 1e-4)
 
     @property
     def spread(self) -> float:
-        if not self.is_valid:
+        bids = self.bids
+        asks = self.asks
+        if not bids or not asks:
             return 0.0
-        return self.best_ask - self.best_bid
+        bb = bids[0].px
+        ba = asks[0].px
+        return (ba - bb) if bb < ba else 0.0
 
     @property
     def spread_bps(self) -> float:
-        mid = self.mid_price
-        if mid <= 0:
+        bids = self.bids
+        asks = self.asks
+        if not bids or not asks:
             return 0.0
-        return (self.spread / mid) * 10_000.0
+        bb = bids[0].px
+        ba = asks[0].px
+        if bb >= ba:
+            return 0.0
+        mid = (bb + ba) * 0.5
+        return ((ba - bb) / mid) * 10_000.0 if mid > 0.0 else 0.0
 
     @property
     def weighted_mid_price(self) -> float:
@@ -244,19 +293,37 @@ class OrderBook:
         P_imb = P_b * (Q_a / (Q_b + Q_a)) + P_a * (Q_b / (Q_b + Q_a))
         Notice: if bid volume Q_b is larger, the price is pulled closer to P_a.
         """
-        if not self.is_valid:
+        bids = self.bids
+        asks = self.asks
+        if not bids or not asks:
             return 0.0
-        qb = self.best_bid_sz
-        qa = self.best_ask_sz
+        b0 = bids[0]
+        a0 = asks[0]
+        bb = b0.px
+        ba = a0.px
+        if bb >= ba:
+            return 0.0
+        qb = b0.sz
+        qa = a0.sz
         total = qb + qa
-        if total <= 0:
-            return self.mid_price
-        return (self.best_bid * qa + self.best_ask * qb) / total
+        if total <= 0.0:
+            return (bb + ba) * 0.5
+        return (bb * qa + ba * qb) / total
 
     def get_depth_volume(self, k_levels: int = 5) -> Tuple[float, float]:
         """Returns total volume on bid and ask sides for top k levels."""
-        bid_vol = sum(level.sz for level in self.bids[:k_levels])
-        ask_vol = sum(level.sz for level in self.asks[:k_levels])
+        bids = self.bids
+        asks = self.asks
+        nb = len(bids)
+        na = len(asks)
+        kb = k_levels if k_levels < nb else nb
+        ka = k_levels if k_levels < na else na
+        bid_vol = 0.0
+        for i in range(kb):
+            bid_vol += bids[i].sz
+        ask_vol = 0.0
+        for i in range(ka):
+            ask_vol += asks[i].sz
         return bid_vol, ask_vol
 
     def avg_level_depth(self, k_levels: int = 10) -> float:
@@ -269,8 +336,18 @@ class OrderBook:
 
     def get_depth_order_counts(self, k_levels: int = 5) -> Tuple[int, int]:
         """Returns total order count 'n' on bid and ask sides for top k levels."""
-        bid_n = sum(level.n for level in self.bids[:k_levels])
-        ask_n = sum(level.n for level in self.asks[:k_levels])
+        bids = self.bids
+        asks = self.asks
+        nb = len(bids)
+        na = len(asks)
+        kb = k_levels if k_levels < nb else nb
+        ka = k_levels if k_levels < na else na
+        bid_n = 0
+        for i in range(kb):
+            bid_n += bids[i].n
+        ask_n = 0
+        for i in range(ka):
+            ask_n += asks[i].n
         return bid_n, ask_n
 
     def depth_imbalance(self, k_levels: int = 5) -> float:
@@ -287,19 +364,20 @@ class OrderBook:
         Weight of level k: w_k = exp(-decay_lambda * k).
         Closer levels have higher weight, but deeper resting liquidity is incorporated.
         """
-        if not self.is_valid:
+        bids = self.bids
+        asks = self.asks
+        if not bids or not asks or bids[0].px >= asks[0].px:
             return 0.0
 
-        n_levels = min(k_levels, len(self.bids), len(self.asks))
+        n_levels = min(k_levels, len(bids), len(asks))
+        weights = get_exp_weights(decay_lambda, n_levels)
         w_bids = 0.0
         w_asks = 0.0
-        total_w = 0.0
 
         for i in range(n_levels):
-            w = math.exp(-decay_lambda * i)
-            w_bids += self.bids[i].sz * w
-            w_asks += self.asks[i].sz * w
-            total_w += w
+            w = weights[i]
+            w_bids += bids[i].sz * w
+            w_asks += asks[i].sz * w
 
         denominator = w_bids + w_asks
         if denominator <= 0:
@@ -401,16 +479,19 @@ class OrderBook:
         
         Spans hundreds or thousands of dollars from mid price to capture macro resting walls.
         """
-        if not self.has_macro_book:
+        mbids = self.macro_bids
+        masks = self.macro_asks
+        if not mbids or not masks:
             return 0.0
 
-        n_levels = min(k_levels, len(self.macro_bids), len(self.macro_asks))
+        n_levels = min(k_levels, len(mbids), len(masks))
+        weights = get_exp_weights(decay_lambda, n_levels)
         w_bids = 0.0
         w_asks = 0.0
         for i in range(n_levels):
-            w = math.exp(-decay_lambda * i)
-            w_bids += self.macro_bids[i].sz * w
-            w_asks += self.macro_asks[i].sz * w
+            w = weights[i]
+            w_bids += mbids[i].sz * w
+            w_asks += masks[i].sz * w
 
         denom = w_bids + w_asks
         if denom <= 0:

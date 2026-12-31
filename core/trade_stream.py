@@ -1,12 +1,13 @@
 """Real-time trade stream processor, volume delta (CVD) tracking, and VPIN bucketizer."""
 
+import bisect
 from collections import deque
 from dataclasses import dataclass
 import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 
-@dataclass
+@dataclass(slots=True)
 class Trade:
     timestamp_ms: int
     price: float
@@ -21,14 +22,14 @@ class Trade:
 
     @property
     def signed_size(self) -> float:
-        return self.size if self.is_buy else -self.size
+        return self.size if self.side == "B" else -self.size
 
     @property
     def notional(self) -> float:
         return self.price * self.size
 
 
-@dataclass
+@dataclass(slots=True)
 class VolumeBucket:
     bucket_idx: int
     target_vol: float
@@ -79,10 +80,23 @@ class TradeManager:
         self.total_volume: float = 0.0
         self.last_trade_time_ms: int = 0
         self.last_price: float = 0.0
-        self._cvd_cache: Dict[Any, Tuple[float, float, float]] = {}
+        self._cvd_cache: Dict[Any, Tuple[int, Tuple[float, float, float]]] = {}
 
-        # VPIN Volume bucket tracking
+        # O(log N) prefix-sum arrays synchronized with self.trades
+        self._ts_arr: List[int] = []
+        self._buy_prefix: List[float] = [0.0]
+        self._sell_prefix: List[float] = [0.0]
+        self._arr_head: int = 0
+        self._monotonic_ts: bool = True
+        self._synced_last_trade: Optional[Trade] = None
+
+        # VPIN Volume bucket tracking + O(1) prefix-sum arrays
         self.completed_buckets: Deque[VolumeBucket] = deque(maxlen=max_vpin_buckets)
+        self._bkt_abs_prefix: List[float] = [0.0]
+        self._bkt_signed_prefix: List[float] = [0.0]
+        self._bkt_vol_prefix: List[float] = [0.0]
+        self._bkt_head: int = 0
+        self._synced_last_bucket: Optional[VolumeBucket] = None
         self.current_bucket: VolumeBucket = VolumeBucket(
             bucket_idx=0,
             target_vol=self.vpin_bucket_size,
@@ -90,41 +104,98 @@ class TradeManager:
         )
 
     def process_raw_trades(self, raw_trades: List[Dict[str, Any]]) -> List[Trade]:
-        """Parses and ingests a list of raw trade dicts from Hyperliquid.
-        
-        Raw trade format:
-        {
-            "coin": "BTC",
-            "side": "B" | "A",
-            "px": "65000.0",
-            "sz": "0.1",
-            "time": 1710000000000,
-            "hash": "0x...",
-            "tid": 123456
-        }
-        """
+        """Parses and ingests a list of raw trade dicts from Hyperliquid."""
         new_trades: List[Trade] = []
+        _Trade = Trade
+        _float = float
+        _int = int
+        _str = str
+        append_new = new_trades.append
+        add_trade = self._add_trade
+        fallback_ms = 0
         for r in raw_trades:
             try:
-                t = Trade(
-                    timestamp_ms=int(r.get("time", time.time() * 1000)),
-                    price=float(r["px"]),
-                    size=float(r["sz"]),
-                    side=str(r["side"]).upper(),
-                    tid=int(r.get("tid", 0)),
-                    hash=str(r.get("hash", "")),
+                raw_t = r.get("time")
+                if raw_t is None:
+                    if fallback_ms == 0:
+                        fallback_ms = _int(time.time() * 1000)
+                    t_ms = fallback_ms
+                else:
+                    t_ms = _int(raw_t)
+                side_raw = r["side"]
+                side_val = side_raw if side_raw in ("B", "A") else _str(side_raw).upper()
+                t = _Trade(
+                    timestamp_ms=t_ms,
+                    price=_float(r["px"]),
+                    size=_float(r["sz"]),
+                    side=side_val,
+                    tid=_int(r.get("tid", 0)),
+                    hash=_str(r.get("hash", "")),
                 )
-                self._add_trade(t)
-                new_trades.append(t)
+                add_trade(t)
+                append_new(t)
             except (ValueError, KeyError):
                 continue
         return new_trades
 
+    def _rebuild_trade_prefix_arrays(self) -> None:
+        """Rebuilds monotonic prefix-sum arrays from self.trades (e.g. after direct test mutation or compaction)."""
+        ts_arr: List[int] = []
+        buy_p: List[float] = [0.0]
+        sell_p: List[float] = [0.0]
+        b_acc = 0.0
+        s_acc = 0.0
+        prev_t = -1
+        mono = True
+        for tr in self.trades:
+            t_ms = tr.timestamp_ms
+            if t_ms < prev_t:
+                mono = False
+            prev_t = t_ms
+            ts_arr.append(t_ms)
+            if tr.side == "B":
+                b_acc += tr.size
+            else:
+                s_acc += tr.size
+            buy_p.append(b_acc)
+            sell_p.append(s_acc)
+        self._ts_arr = ts_arr
+        self._buy_prefix = buy_p
+        self._sell_prefix = sell_p
+        self._arr_head = 0
+        self._monotonic_ts = mono
+        self._synced_last_trade = self.trades[-1] if self.trades else None
+
     def _add_trade(self, trade: Trade) -> None:
-        self.trades.append(trade)
+        # Check if external code mutated self.trades directly before this call
+        cur_len = len(self.trades)
+        active_prefix_len = len(self._ts_arr) - self._arr_head
+        if cur_len != active_prefix_len or (cur_len > 0 and self.trades[-1] is not self._synced_last_trade):
+            self.trades.append(trade)
+            self._rebuild_trade_prefix_arrays()
+        else:
+            self.trades.append(trade)
+            t_ms = trade.timestamp_ms
+            if self._ts_arr and t_ms < self._ts_arr[-1]:
+                self._monotonic_ts = False
+            self._ts_arr.append(t_ms)
+            sz = trade.size
+            if trade.side == "B":
+                self._buy_prefix.append(self._buy_prefix[-1] + sz)
+                self._sell_prefix.append(self._sell_prefix[-1])
+            else:
+                self._buy_prefix.append(self._buy_prefix[-1])
+                self._sell_prefix.append(self._sell_prefix[-1] + sz)
+            if (len(self._ts_arr) - self._arr_head) > self.max_trades:
+                self._arr_head += 1
+            if self._arr_head >= 4096:
+                self._rebuild_trade_prefix_arrays()
+            else:
+                self._synced_last_trade = trade
+
         self.last_trade_time_ms = trade.timestamp_ms
         self.last_price = trade.price
-        self.total_cvd += trade.signed_size
+        self.total_cvd += (trade.size if trade.side == "B" else -trade.size)
         self.total_volume += trade.size
         self._cvd_cache.clear()
 
@@ -165,18 +236,73 @@ class TradeManager:
                 self.current_bucket.end_time_ms = t_ms
                 remaining_vol -= needed
 
-                # Archive completed bucket
-                self.completed_buckets.append(self.current_bucket)
+                # Archive completed bucket with O(1) prefix-sum tracking
+                done_bkt = self.current_bucket
+                bkt_len = len(self.completed_buckets)
+                active_bkt_len = len(self._bkt_vol_prefix) - 1 - self._bkt_head
+                self.completed_buckets.append(done_bkt)
+                if bkt_len != active_bkt_len or (bkt_len > 0 and self.completed_buckets[-2] is not self._synced_last_bucket):
+                    self._rebuild_bucket_prefixes()
+                else:
+                    bv = done_bkt.buy_vol
+                    sv = done_bkt.sell_vol
+                    self._bkt_abs_prefix.append(self._bkt_abs_prefix[-1] + abs(bv - sv))
+                    self._bkt_signed_prefix.append(self._bkt_signed_prefix[-1] + (bv - sv))
+                    self._bkt_vol_prefix.append(self._bkt_vol_prefix[-1] + (bv + sv))
+                    if (len(self._bkt_vol_prefix) - 1 - self._bkt_head) > self.max_vpin_buckets:
+                        self._bkt_head += 1
+                    if self._bkt_head >= 1024:
+                        self._rebuild_bucket_prefixes()
+                    else:
+                        self._synced_last_bucket = done_bkt
 
                 # Initialize next bucket
-                # Initialize next bucket
-                new_idx = self.current_bucket.bucket_idx + 1
+                new_idx = done_bkt.bucket_idx + 1
                 self.current_bucket = VolumeBucket(
                     bucket_idx=new_idx,
                     target_vol=self.vpin_bucket_size * self.notional_scale,
                     start_time_ms=t_ms,
                     start_price=px,
                 )
+
+    def _rebuild_bucket_prefixes(self) -> None:
+        abs_p: List[float] = [0.0]
+        sig_p: List[float] = [0.0]
+        vol_p: List[float] = [0.0]
+        a_acc = 0.0
+        s_acc = 0.0
+        v_acc = 0.0
+        for b in self.completed_buckets:
+            bv = b.buy_vol
+            sv = b.sell_vol
+            a_acc += abs(bv - sv)
+            s_acc += (bv - sv)
+            v_acc += (bv + sv)
+            abs_p.append(a_acc)
+            sig_p.append(s_acc)
+            vol_p.append(v_acc)
+        self._bkt_abs_prefix = abs_p
+        self._bkt_signed_prefix = sig_p
+        self._bkt_vol_prefix = vol_p
+        self._bkt_head = 0
+        self._synced_last_bucket = self.completed_buckets[-1] if self.completed_buckets else None
+
+    def get_vpin_aggregates(self, n_buckets: int) -> Tuple[float, float, float]:
+        """Returns (total_abs_imbalance, total_signed_imbalance, total_vol) across last n_buckets in O(1)."""
+        n_comp = len(self.completed_buckets)
+        if n_comp == 0 or n_buckets <= 0:
+            return 0.0, 0.0, 0.0
+        active_bkt_len = len(self._bkt_vol_prefix) - 1 - self._bkt_head
+        if n_comp != active_bkt_len or self.completed_buckets[-1] is not self._synced_last_bucket:
+            self._rebuild_bucket_prefixes()
+        take = n_buckets if n_buckets < n_comp else n_comp
+        end_idx = len(self._bkt_vol_prefix) - 1
+        start_idx = end_idx - take
+        return (
+            self._bkt_abs_prefix[end_idx] - self._bkt_abs_prefix[start_idx],
+            self._bkt_signed_prefix[end_idx] - self._bkt_signed_prefix[start_idx],
+            self._bkt_vol_prefix[end_idx] - self._bkt_vol_prefix[start_idx],
+        )
 
     @property
     def notional_scale(self) -> float:
@@ -202,10 +328,13 @@ class TradeManager:
         return wall_ms
 
     def get_cvd_in_window(self, window_secs: float, now_ms: Optional[int] = None) -> Tuple[float, float, float]:
-        """Calculates (CVD, BuyVol, SellVol) over the last N seconds.
-        
-        Properly decays to 0.0 when time advances past window_secs without trades.
-        """
+        """Calculates (CVD, BuyVol, SellVol) over the last N seconds in O(log N) via prefix sums."""
+        n_trades = len(self.trades)
+        active_prefix_len = len(self._ts_arr) - self._arr_head
+        if n_trades != active_prefix_len or (n_trades > 0 and self.trades[-1] is not self._synced_last_trade):
+            self._rebuild_trade_prefix_arrays()
+            self._cvd_cache.clear()
+
         effective_now = self._resolve_effective_now(now_ms)
         w_key = round(window_secs, 3)
         bucket_idx = effective_now // 250
@@ -213,25 +342,61 @@ class TradeManager:
         if cached is not None and cached[0] == bucket_idx:
             return cached[1]
 
+        if n_trades == 0:
+            res = (0.0, 0.0, 0.0)
+            self._cvd_cache[w_key] = (bucket_idx, res)
+            return res
+
         cutoff_ms = effective_now - int(window_secs * 1000)
 
-        cvd = 0.0
+        if self._monotonic_ts:
+            idx = bisect.bisect_left(self._ts_arr, cutoff_ms, lo=self._arr_head)
+            end_i = len(self._ts_arr)
+            buy_vol = self._buy_prefix[end_i] - self._buy_prefix[idx]
+            sell_vol = self._sell_prefix[end_i] - self._sell_prefix[idx]
+            cvd = buy_vol - sell_vol
+        else:
+            cvd = 0.0
+            buy_vol = 0.0
+            sell_vol = 0.0
+            for t in reversed(self.trades):
+                if t.timestamp_ms < cutoff_ms:
+                    break
+                if t.side == "B":
+                    buy_vol += t.size
+                    cvd += t.size
+                else:
+                    sell_vol += t.size
+                    cvd -= t.size
+
+        res = (cvd, buy_vol, sell_vol)
+        self._cvd_cache[w_key] = (bucket_idx, res)
+        return res
+
+    def get_exact_cvd_since(self, cutoff_ms: int) -> Tuple[float, float, float]:
+        """Returns exact (cvd, buy_vol, sell_vol) for trades with timestamp_ms >= cutoff_ms in O(log N)."""
+        n_trades = len(self.trades)
+        if n_trades == 0:
+            return 0.0, 0.0, 0.0
+        active_prefix_len = len(self._ts_arr) - self._arr_head
+        if n_trades != active_prefix_len or self.trades[-1] is not self._synced_last_trade:
+            self._rebuild_trade_prefix_arrays()
+        if self._monotonic_ts:
+            idx = bisect.bisect_left(self._ts_arr, cutoff_ms, lo=self._arr_head)
+            end_i = len(self._ts_arr)
+            buy_vol = self._buy_prefix[end_i] - self._buy_prefix[idx]
+            sell_vol = self._sell_prefix[end_i] - self._sell_prefix[idx]
+            return buy_vol - sell_vol, buy_vol, sell_vol
         buy_vol = 0.0
         sell_vol = 0.0
-
         for t in reversed(self.trades):
             if t.timestamp_ms < cutoff_ms:
                 break
             if t.side == "B":
                 buy_vol += t.size
-                cvd += t.size
             else:
                 sell_vol += t.size
-                cvd -= t.size
-
-        res = (cvd, buy_vol, sell_vol)
-        self._cvd_cache[w_key] = (bucket_idx, res)
-        return res
+        return buy_vol - sell_vol, buy_vol, sell_vol
 
     def get_recent_large_trades(
         self, min_sz_btc: float = 1.0, lookback_secs: float = 10.0, now_ms: Optional[int] = None
@@ -250,20 +415,12 @@ class TradeManager:
         return large
 
     def calculate_vpin(self, n_buckets: int = 30) -> Optional[float]:
-        """Calculates Easley, Lopez de Prado, O'Hara Volume-Synchronized Probability of Toxicity.
-        
-        VPIN = sum_{tau=1}^N |V_B - V_S| / (N * V)
-        Returns a value between 0.0 (perfectly balanced volume) and 1.0 (pure toxic informed one-way flow).
-        """
+        """Calculates Easley, Lopez de Prado, O'Hara Volume-Synchronized Probability of Toxicity in O(1)."""
         if len(self.completed_buckets) < n_buckets:
-            # Not enough buckets completed yet
             return None
 
-        recent = list(self.completed_buckets)[-n_buckets:]
-        total_imbalance = sum(b.abs_imbalance for b in recent)
-        total_volume = sum(b.total_vol for b in recent)
-
-        if total_volume <= 0:
+        total_imbalance, _, total_volume = self.get_vpin_aggregates(n_buckets)
+        if total_volume <= 0.0:
             return 0.0
 
         return total_imbalance / total_volume

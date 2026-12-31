@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -46,6 +46,7 @@ class L2FeatureExtractor:
         book: OrderBook,
         trades: TradeManager,
         timestamp_ms: Optional[int] = None,
+        precomputed: Optional[Dict[str, Any]] = None,
     ) -> Optional[np.ndarray]:
         """Returns 1D numpy array of features corresponding to FEATURE_NAMES, or None if book is invalid."""
         if not book.is_valid:
@@ -60,15 +61,21 @@ class L2FeatureExtractor:
         wobi_20 = book.distance_weighted_imbalance(k_levels=20)
         order_count_imb_5 = book.order_count_imbalance(k_levels=5)
 
-        wobi_res = self.wobi_sig.compute(book, trades, now_ms)
+        wobi_res = precomputed.get("WOBI") if precomputed else None
+        if wobi_res is None or not wobi_res.metadata.get("enabled", True):
+            wobi_res = self.wobi_sig.compute(book, trades, now_ms)
         whale_wall_skew = wobi_res.score
 
         # 2. VOI feature
-        voi_res = self.voi_sig.compute(book, trades, now_ms)
+        voi_res = precomputed.get("VOI") if precomputed else None
+        if voi_res is None or not voi_res.metadata.get("enabled", True):
+            voi_res = self.voi_sig.compute(book, trades, now_ms)
         voi_zscore = voi_res.score
 
         # 3. MicroPrice drift
-        mp_res = self.micro_sig.compute(book, trades, now_ms)
+        mp_res = precomputed.get("MicroPrice") if precomputed else None
+        if mp_res is None or not mp_res.metadata.get("enabled", True):
+            mp_res = self.micro_sig.compute(book, trades, now_ms)
         microprice_drift = mp_res.score
 
         # 4. Spread and depth ratio (excess spread beyond 1-tick minimum)
@@ -79,31 +86,31 @@ class L2FeatureExtractor:
         depth_log_ratio = max(-2.5, min(2.5, depth_log_ratio))
 
         # 5. CVD Absorption & Delta
-        abs_res = self.abs_sig.compute(book, trades, now_ms)
+        abs_res = precomputed.get("Absorption") if precomputed else None
+        if abs_res is None or not abs_res.metadata.get("enabled", True):
+            abs_res = self.abs_sig.compute(book, trades, now_ms)
         cvd_30s_ratio = abs_res.raw_value
 
         # 6. VPIN toxicity
-        vpin_res = self.vpin_sig.compute(book, trades, now_ms)
+        vpin_res = precomputed.get("VPIN") if precomputed else None
+        if vpin_res is None or not vpin_res.metadata.get("enabled", True):
+            vpin_res = self.vpin_sig.compute(book, trades, now_ms)
         vpin_toxicity = vpin_res.raw_value
         vpin_signed_flow = vpin_res.score
 
-        features = np.array([
-            wobi_1,
-            wobi_5,
-            wobi_20,
-            order_count_imb_5,
-            whale_wall_skew,
-            voi_zscore,
-            microprice_drift,
-            spread_bps,
-            depth_log_ratio,
-            cvd_30s_ratio,
-            vpin_toxicity,
-            vpin_signed_flow,
-        ], dtype=np.float64)
-
-        # Replace any potential NaNs or Infs
-        np.nan_to_num(features, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
+        features = np.empty(12, dtype=np.float64)
+        features[0] = wobi_1 if math.isfinite(wobi_1) else 0.0
+        features[1] = wobi_5 if math.isfinite(wobi_5) else 0.0
+        features[2] = wobi_20 if math.isfinite(wobi_20) else 0.0
+        features[3] = order_count_imb_5 if math.isfinite(order_count_imb_5) else 0.0
+        features[4] = whale_wall_skew if math.isfinite(whale_wall_skew) else 0.0
+        features[5] = voi_zscore if math.isfinite(voi_zscore) else 0.0
+        features[6] = microprice_drift if math.isfinite(microprice_drift) else 0.0
+        features[7] = spread_bps if math.isfinite(spread_bps) else 0.0
+        features[8] = depth_log_ratio if math.isfinite(depth_log_ratio) else 0.0
+        features[9] = cvd_30s_ratio if math.isfinite(cvd_30s_ratio) else 0.0
+        features[10] = vpin_toxicity if math.isfinite(vpin_toxicity) else 0.0
+        features[11] = vpin_signed_flow if math.isfinite(vpin_signed_flow) else 0.0
         return features
 
     def get_feature_dict(

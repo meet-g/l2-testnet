@@ -15,6 +15,22 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+try:
+    import orjson
+
+    def _fast_dumps_text(obj: Any) -> str:
+        return orjson.dumps(obj, default=str).decode("utf-8")
+
+    def _fast_loads_text(data: Any) -> Any:
+        return orjson.loads(data)
+
+except ImportError:
+    def _fast_dumps_text(obj: Any) -> str:
+        return json.dumps(obj, default=str)
+
+    def _fast_loads_text(data: Any) -> Any:
+        return json.loads(data)
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -98,7 +114,7 @@ class TelemetryBroadcaster:
             return
 
         self.last_broadcast_time = now
-        payload_str = json.dumps(snapshot, default=str)
+        payload_str = _fast_dumps_text(snapshot)
         self.last_payload = payload_str
 
         async with self.lock:
@@ -1127,9 +1143,9 @@ def create_web_app(
             while not broadcaster.is_closing:
                 try:
                     data = await asyncio.wait_for(ws.receive_text(), timeout=0.5)
-                    msg = json.loads(data)
+                    msg = _fast_loads_text(data)
                     if msg.get("type") == "ping":
-                        await ws.send_text(json.dumps({"type": "pong", "time": time.time()}))
+                        await ws.send_text(_fast_dumps_text({"type": "pong", "time": time.time()}))
                 except asyncio.TimeoutError:
                     if broadcaster.is_closing:
                         break

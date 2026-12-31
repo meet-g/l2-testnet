@@ -5,14 +5,17 @@ Momentum Expansion, Queue Replenishment, Composite Alpha) directly to the live H
 order book via the official SDK with comprehensive risk guardrails.
 """
 
+import bisect
+from collections import deque
 import concurrent.futures
 import logging
 import math
+import re
 import socket
 import sys
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection
 
@@ -35,6 +38,10 @@ from hyperliquid.utils import constants
 from rich.console import Console
 
 from config import AppConfig, canonicalize_coin_symbol
+from core.fast_signing import accelerate_exchange_transport, install_fast_signing
+
+install_fast_signing()
+_BBO_RE = re.compile(r"bbo was ([\d\.]+)@([\d\.]+)")
 
 
 class FastHTTPAdapter(HTTPAdapter):
@@ -145,7 +152,11 @@ class LiveOrderExecutor:
         self.trough_unrealized_bps: float = 0.0
         self.last_best_bid: float = 0.0
         self.last_best_ask: float = 0.0
-        self._price_history: List[Tuple[float, float]] = []
+        self._price_history: Deque[Tuple[float, float]] = deque()
+        self._vol_1s_prices: Deque[float] = deque(maxlen=305)
+        self._last_vol_sec: int = -1
+        self._cached_dyn_vol: float = 3.5
+        self._last_keepalive_time: float = 0.0
         self._processed_fill_oids: set = set()
         self._processed_fill_tids: set = set()
         self._tracked_trigger_oids: set = set()
@@ -202,7 +213,8 @@ class LiveOrderExecutor:
                 perp_dexs=perp_dexs,
             )
 
-            # Performance Optimization: Mount FastHTTPAdapter with TCP_NODELAY to disable Nagle packet delay
+            # Performance Optimization: Mount FastHTTPAdapter with TCP_NODELAY + C-backed signing & orjson transport
+            install_fast_signing()
             if hasattr(self.exchange, "session") and self.exchange.session:
                 adapter = FastHTTPAdapter(pool_connections=20, pool_maxsize=20)
                 self.exchange.session.mount("https://", adapter)
@@ -211,6 +223,12 @@ class LiveOrderExecutor:
                 adapter_info = FastHTTPAdapter(pool_connections=20, pool_maxsize=20)
                 self.info.session.mount("https://", adapter_info)
                 self.info.session.mount("http://", adapter_info)
+            accelerate_exchange_transport(self.exchange)
+            accelerate_exchange_transport(self.info)
+
+            # Pre-warm the /exchange TLS connection socket in background so first live order avoids ~200ms TLS handshake
+            if type(self.exchange).__name__ == "Exchange" and hasattr(self, "_sync_executor") and self._sync_executor:
+                self._sync_executor.submit(self._warm_exchange_connection)
 
             # Retrieve asset decimals and specifications from exchange metadata
             try:
@@ -464,6 +482,33 @@ class LiveOrderExecutor:
 
         return trade_dict
 
+    def _warm_exchange_connection(self) -> None:
+        """Keeps `self.exchange.session` TLS keep-alive socket pool hot so `/exchange` posts avoid cold handshakes."""
+        ex = self.exchange
+        if ex is None or type(ex).__name__ != "Exchange":
+            return
+        sess = getattr(ex, "session", None)
+        if sess is None:
+            return
+        try:
+            self._last_keepalive_time = time.time()
+            sess.post(
+                f"{self.base_url}/info",
+                data=b'{"type":"l2Book","coin":"BTC"}',
+                headers={"Content-Type": "application/json"},
+                timeout=3.0,
+            )
+        except Exception:
+            pass
+
+    def _trigger_state_sync(self, blocking: bool) -> None:
+        """Triggers state reconciliation; runs asynchronously on `_sync_executor` when called from async order worker."""
+        if blocking:
+            self.sync_state(force=True)
+        else:
+            self.last_sync_time = 0.0
+            self.sync_state(force=False)
+
     def sync_state(self, force: bool = False) -> None:
         """Synchronizes on-chain positions and open orders.
         
@@ -496,6 +541,8 @@ class LiveOrderExecutor:
 
     def _do_sync(self, now: float) -> None:
         """Core sync implementation that queries Hyperliquid REST API."""
+        if (now - max(self.last_order_time, getattr(self, "_last_keepalive_time", 0.0))) >= 25.0:
+            self._warm_exchange_connection()
         try:
             # Sync user position and margin summary
             user_state = self.info.user_state(self.account_address, dex=self.dex) if self.dex else self.info.user_state(self.account_address)
@@ -1345,7 +1392,7 @@ class LiveOrderExecutor:
                             if oid in self.active_order_oids:
                                 self.active_order_oids.remove(oid)
                             self.active_order = None
-                            self.sync_state(force=True)
+                            self._trigger_state_sync(blocking=not dispatch_async)
                             return res
 
                         if "reduce only" in err_msg.lower():
@@ -1358,7 +1405,7 @@ class LiveOrderExecutor:
                             self.trailing_stop_active = False
                             self.entry_price = 0.0
                             self.entry_fee_usd = 0.0
-                            self.sync_state(force=True)
+                            self._trigger_state_sync(blocking=not dispatch_async)
                             return res
 
                         if "Post only order would have immediately matched" in err_msg:
@@ -1384,28 +1431,28 @@ class LiveOrderExecutor:
                                 )
                             else:
                                 self.console.print(f"[dim yellow][LiveExecutor] [{strat_tag}] Post-only modify would match resting liquidity -> Cancelling order {oid} to prevent orphan accumulation.[/dim yellow]")
-                                self.cancel_order(oid)
+                                self.cancel_order(oid, non_blocking=False)
                                 self.active_order = None
-                                self.sync_state(force=True)
+                                self._trigger_state_sync(blocking=not dispatch_async)
                                 return res
 
                         self.console.print(f"[dim yellow][LiveExecutor] [{strat_tag}] Modify rejected ({err_msg}). Cancelling order {oid} to prevent orphan accumulation...[/dim yellow]")
-                        self.cancel_order(oid)
+                        self.cancel_order(oid, non_blocking=False)
                         self.active_order = None
-                        self.sync_state(force=True)
+                        self._trigger_state_sync(blocking=not dispatch_async)
                         return res
 
                 self.console.print(f"[dim yellow][LiveExecutor] [{strat_tag}] Modify rejected with status {res.get('status')}. Cancelling order {oid}...[/dim yellow]")
-                self.cancel_order(oid)
+                self.cancel_order(oid, non_blocking=False)
                 self.active_order = None
-                self.sync_state(force=True)
+                self._trigger_state_sync(blocking=not dispatch_async)
                 return res
 
             except Exception as e:
                 self.console.print(f"[dim red][LiveExecutor] Modify exception: {e}. Cancelling order {oid}...[/dim red]")
-                self.cancel_order(oid)
+                self.cancel_order(oid, non_blocking=False)
                 self.active_order = None
-                self.sync_state(force=True)
+                self._trigger_state_sync(blocking=not dispatch_async)
                 return None
 
         if dispatch_async and hasattr(self, "_order_executor") and self._order_executor:
@@ -1522,11 +1569,12 @@ class LiveOrderExecutor:
                     # Entry is already in-flight on the wire; skip duplicate dispatch
                     return None
 
+        dispatch_async = self.non_blocking if non_blocking is None else non_blocking
         strat_tag = strategy_name or (self.position_strategy if is_exit else self.strategy_name)
         if not is_exit:
             if self.active_order_oids:
                 for orphan_oid in list(self.active_order_oids):
-                    self.cancel_order(orphan_oid, non_blocking=False)
+                    self.cancel_order(orphan_oid, non_blocking=dispatch_async)
 
         # Forced market orders override: Never quote passive post-only maker orders
         if getattr(self, "force_market_orders", False):
@@ -1618,10 +1666,9 @@ class LiveOrderExecutor:
         if grouping_val != "na" and order_reduce_only and tif == "Alo":
             grouping_val = "na"
 
-        dispatch_async = self.non_blocking if non_blocking is None else non_blocking
-
         # Update last order time immediately to enforce cooldown
         self.last_order_time = now
+        self._cancel_in_flight = False
 
         self._order_counter += 1
         order_token = self._order_counter
@@ -1816,8 +1863,7 @@ class LiveOrderExecutor:
                             self.sync_state(force=False)
                         elif "Post only order would have immediately matched" in str(err_msg):
                             # Parse true top-of-book from error string: "bbo was <bid>@<ask>"
-                            import re
-                            bbo_match = re.search(r"bbo was ([\d\.]+)@([\d\.]+)", str(err_msg))
+                            bbo_match = _BBO_RE.search(str(err_msg))
                             if bbo_match:
                                 try:
                                     parsed_bid = float(bbo_match.group(1))
@@ -1880,7 +1926,7 @@ class LiveOrderExecutor:
                             self.entry_price = 0.0
                             self.entry_fee_usd = 0.0
                             self.active_order = None
-                            self.sync_state(force=True)
+                            self._trigger_state_sync(blocking=not dispatch_async)
                         if self.auditor:
                             self.auditor.record_live_order_event(
                                 strategy_name=strat_tag,
@@ -1990,14 +2036,16 @@ class LiveOrderExecutor:
             return None
 
         strat_tag = strategy_name or self.strategy_name
+        dispatch_async = self.non_blocking if non_blocking is None else non_blocking
 
-        # Cancel any existing open entry orders or orphan OIDs to prevent multi-order stacking
+        # Cancel any existing open entry orders or orphan OIDs on FIFO worker without stalling main asyncio loop
         if not kwargs.get("is_exit", False):
             if self.active_order_oids:
                 for orphan_oid in list(self.active_order_oids):
-                    self.cancel_order(orphan_oid, non_blocking=False)
+                    self.cancel_order(orphan_oid, non_blocking=dispatch_async)
             if self.active_order and not self.active_order.get("is_exit", False) and self.active_order.get("oid", -1) > 0:
-                self.cancel_order(self.active_order["oid"], non_blocking=False)
+                self.cancel_order(self.active_order["oid"], non_blocking=dispatch_async)
+        self._cancel_in_flight = False
 
         # Forced market orders override: Never quote passive post-only bracket entry
         if getattr(self, "force_market_orders", False):
@@ -2070,7 +2118,6 @@ class LiveOrderExecutor:
             "reduce_only": True,
         }
 
-        dispatch_async = self.non_blocking if non_blocking is None else non_blocking
         now = time.time()
         order_token = uuid.uuid4().hex
 
@@ -2502,7 +2549,23 @@ class LiveOrderExecutor:
             self._price_history.append((now, mid_price))
             cutoff_sec = now - 300.0
             while self._price_history and self._price_history[0][0] < cutoff_sec:
-                self._price_history.pop(0)
+                self._price_history.popleft()
+            now_sec_i = int(now)
+            if now_sec_i != self._last_vol_sec:
+                self._last_vol_sec = now_sec_i
+                self._vol_1s_prices.append(mid_price)
+                if len(self._vol_1s_prices) >= 5:
+                    v_pxs = self._vol_1s_prices
+                    ret_sum = 0.0
+                    ret_cnt = 0
+                    prev_p = v_pxs[0]
+                    for idx_v in range(1, len(v_pxs)):
+                        cur_p = v_pxs[idx_v]
+                        if prev_p > 0:
+                            ret_sum += abs((cur_p - prev_p) / prev_p) * 10_000.0
+                            ret_cnt += 1
+                        prev_p = cur_p
+                    self._cached_dyn_vol = max(1.0, (ret_sum / ret_cnt) * 2.0) if ret_cnt > 0 else 3.5
         tick_size = 10.0 ** (-self.max_price_decimals) if self.max_price_decimals > 0 else (0.10 if "xyz:" in str(self.coin).lower() else 1.0)
 
         if self.capital_usd is not None and self.capital_usd > 0 and mid_price > 0:
@@ -2550,20 +2613,15 @@ class LiveOrderExecutor:
                     vol_mult = float(getattr(strat_cfg, "dynamic_tp_vol_mult", 0.8) or 0.8)
                     min_tp = float(getattr(strat_cfg, "dynamic_tp_min_bps", 4.0) or 4.0)
                     max_tp = float(getattr(strat_cfg, "dynamic_tp_max_bps", 12.0) or 12.0)
-                    cur_vol = 3.5
-                    # 1-second downsampled prices over rolling buffer for frequency invariance
-                    downsampled_pxs = []
-                    last_sec = -1
-                    for t_sec, px in self._price_history:
-                        s = int(t_sec)
-                        if s != last_sec:
-                            downsampled_pxs.append(px)
-                            last_sec = s
-                    pxs = downsampled_pxs if len(downsampled_pxs) >= 5 else [p for _, p in self._price_history]
-                    if len(pxs) >= 2:
-                        rets = [abs((pxs[i] - pxs[i - 1]) / pxs[i - 1]) * 10_000.0 for i in range(1, len(pxs)) if pxs[i - 1] > 0]
-                        if rets:
-                            cur_vol = max(1.0, (sum(rets) / len(rets)) * 2.0)
+                    if len(self._vol_1s_prices) >= 5:
+                        cur_vol = self._cached_dyn_vol
+                    else:
+                        cur_vol = 3.5
+                        pxs = [p for _, p in self._price_history]
+                        if len(pxs) >= 2:
+                            rets = [abs((pxs[i] - pxs[i - 1]) / pxs[i - 1]) * 10_000.0 for i in range(1, len(pxs)) if pxs[i - 1] > 0]
+                            if rets:
+                                cur_vol = max(1.0, (sum(rets) / len(rets)) * 2.0)
                     cur_tp_bps = max(min_tp, min(max_tp, spread_mult * spread_bps + vol_mult * cur_vol))
                     cur_trail_act_bps = float(getattr(strat_cfg, "trailing_stop_activation_bps", None) or max(2.5, cur_tp_bps * 0.5))
                     cur_trail_dist_bps = float(getattr(strat_cfg, "trailing_stop_distance_bps", None) or max(1.0, cur_tp_bps * 0.25))
@@ -2835,20 +2893,15 @@ class LiveOrderExecutor:
                     vol_mult = float(getattr(strat_cfg, "dynamic_tp_vol_mult", 0.8) or 0.8)
                     min_tp = float(getattr(strat_cfg, "dynamic_tp_min_bps", 4.0) or 4.0)
                     max_tp = float(getattr(strat_cfg, "dynamic_tp_max_bps", 12.0) or 12.0)
-                    cur_vol = 3.5
-                    # 1-second downsampled prices over rolling buffer for frequency invariance
-                    downsampled_pxs = []
-                    last_sec = -1
-                    for t_sec, px in self._price_history:
-                        s = int(t_sec)
-                        if s != last_sec:
-                            downsampled_pxs.append(px)
-                            last_sec = s
-                    pxs = downsampled_pxs if len(downsampled_pxs) >= 5 else [p for _, p in self._price_history]
-                    if len(pxs) >= 2:
-                        rets = [abs((pxs[i] - pxs[i - 1]) / pxs[i - 1]) * 10_000.0 for i in range(1, len(pxs)) if pxs[i - 1] > 0]
-                        if rets:
-                            cur_vol = max(1.0, (sum(rets) / len(rets)) * 2.0)
+                    if len(self._vol_1s_prices) >= 5:
+                        cur_vol = self._cached_dyn_vol
+                    else:
+                        cur_vol = 3.5
+                        pxs = [p for _, p in self._price_history]
+                        if len(pxs) >= 2:
+                            rets = [abs((pxs[i] - pxs[i - 1]) / pxs[i - 1]) * 10_000.0 for i in range(1, len(pxs)) if pxs[i - 1] > 0]
+                            if rets:
+                                cur_vol = max(1.0, (sum(rets) / len(rets)) * 2.0)
                     cur_tp_bps = max(min_tp, min(max_tp, spread_mult * spread_bps + vol_mult * cur_vol))
                     cur_trail_act_bps = float(getattr(strat_cfg, "trailing_stop_activation_bps", None) or max(2.5, cur_tp_bps * 0.5))
                     cur_trail_dist_bps = float(getattr(strat_cfg, "trailing_stop_distance_bps", None) or max(1.0, cur_tp_bps * 0.25))
@@ -3165,13 +3218,13 @@ class LiveOrderExecutor:
                 trend_win = getattr(strat_cfg, "trend_window_secs", 60.0) or 60.0
                 max_drift = getattr(strat_cfg, "max_counter_trend_bps", 1.0) or 1.0
                 cutoff = now - trend_win
-                past_px = None
-                for t_sec, px in self._price_history:
-                    if t_sec >= cutoff:
-                        past_px = px
-                        break
-                if past_px is None and self._price_history:
+                idx_tr = bisect.bisect_left(self._price_history, (cutoff, -1.0))
+                if idx_tr < len(self._price_history):
+                    past_px = self._price_history[idx_tr][1]
+                elif self._price_history:
                     past_px = self._price_history[0][1]
+                else:
+                    past_px = None
                 if past_px and past_px > 0:
                     trend_bps = ((mid_price - past_px) / past_px) * 10_000.0
                     if trend_bps < -max_drift:
@@ -3381,13 +3434,13 @@ class LiveOrderExecutor:
                 trend_win = getattr(strat_cfg, "trend_window_secs", 60.0) or 60.0
                 max_drift = getattr(strat_cfg, "max_counter_trend_bps", 1.0) or 1.0
                 cutoff = now - trend_win
-                past_px = None
-                for t_sec, px in self._price_history:
-                    if t_sec >= cutoff:
-                        past_px = px
-                        break
-                if past_px is None and self._price_history:
+                idx_tr = bisect.bisect_left(self._price_history, (cutoff, -1.0))
+                if idx_tr < len(self._price_history):
+                    past_px = self._price_history[idx_tr][1]
+                elif self._price_history:
                     past_px = self._price_history[0][1]
+                else:
+                    past_px = None
                 if past_px and past_px > 0:
                     trend_bps = ((mid_price - past_px) / past_px) * 10_000.0
                     if trend_bps > max_drift:

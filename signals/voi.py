@@ -46,7 +46,15 @@ class VOISignal(BaseSignal):
         self.voi_history: Deque[float] = deque(maxlen=history_window)
         self.recent_30: Deque[float] = deque(maxlen=30)
         self.voi_time_history: Deque[Tuple[int, float]] = deque(maxlen=5000)
+        self._recent_time_history: Deque[Tuple[int, float]] = deque(maxlen=5000)
         self.rolling_voi_sum: float = 0.0
+        self._time_sum: float = 0.0
+        self._time_sq_sum: float = 0.0
+        self._recent_time_sum: float = 0.0
+        self._count_sum: float = 0.0
+        self._count_sq_sum: float = 0.0
+        self._recent_30_sum: float = 0.0
+        self._tick_counter: int = 0
 
     def compute(
         self,
@@ -96,39 +104,92 @@ class VOISignal(BaseSignal):
         self.prev_ask_px = curr_ask_px
         self.prev_ask_sz = curr_ask_sz
 
-        # Store in rolling windows (both count-based and time-based)
+        # Store in rolling windows (both count-based and time-based) with O(1) incremental sums
+        self._tick_counter += 1
+        reanchor = (self._tick_counter & 4095) == 0
+
+        if len(self.voi_history) == self.history_window:
+            evicted = self.voi_history[0]
+            self._count_sum -= evicted
+            self._count_sq_sum -= evicted * evicted
         self.voi_history.append(instant_voi)
+        self._count_sum += instant_voi
+        self._count_sq_sum += instant_voi * instant_voi
+
+        if len(self.recent_30) == 30:
+            self._recent_30_sum -= self.recent_30[0]
         self.recent_30.append(instant_voi)
+        self._recent_30_sum += instant_voi
 
         use_time_window = False
         if now_ms and now_ms > 1000:
+            if self.voi_time_history and now_ms < self.voi_time_history[-1][0]:
+                self.voi_time_history.clear()
+                self._recent_time_history.clear()
+                self._time_sum = 0.0
+                self._time_sq_sum = 0.0
+                self._recent_time_sum = 0.0
+
+            if len(self.voi_time_history) == 5000:
+                _, ev_v = self.voi_time_history[0]
+                self._time_sum -= ev_v
+                self._time_sq_sum -= ev_v * ev_v
             self.voi_time_history.append((now_ms, instant_voi))
+            self._time_sum += instant_voi
+            self._time_sq_sum += instant_voi * instant_voi
+
             cutoff_ms = now_ms - 120_000
             while self.voi_time_history and self.voi_time_history[0][0] < cutoff_ms:
-                self.voi_time_history.popleft()
+                _, old_v = self.voi_time_history.popleft()
+                self._time_sum -= old_v
+                self._time_sq_sum -= old_v * old_v
+
+            if len(self._recent_time_history) == 5000:
+                _, ev_rv = self._recent_time_history[0]
+                self._recent_time_sum -= ev_rv
+            self._recent_time_history.append((now_ms, instant_voi))
+            self._recent_time_sum += instant_voi
+
+            recent_cutoff = now_ms - 30_000
+            while self._recent_time_history and self._recent_time_history[0][0] < recent_cutoff:
+                _, old_rv = self._recent_time_history.popleft()
+                self._recent_time_sum -= old_rv
+
+            if reanchor:
+                self._time_sum = sum(v for _, v in self.voi_time_history)
+                self._time_sq_sum = sum(v * v for _, v in self.voi_time_history)
+                self._recent_time_sum = sum(v for _, v in self._recent_time_history)
+                self._count_sum = sum(self.voi_history)
+                self._count_sq_sum = sum(v * v for v in self.voi_history)
+                self._recent_30_sum = sum(self.recent_30)
+
             if self.voi_time_history and (now_ms - self.voi_time_history[0][0]) >= 3000:
                 use_time_window = True
+        elif reanchor:
+            self._count_sum = sum(self.voi_history)
+            self._count_sq_sum = sum(v * v for v in self.voi_history)
+            self._recent_30_sum = sum(self.recent_30)
 
         if use_time_window:
-            recent_cutoff = now_ms - 30_000
-            recent_vals = [v for t, v in self.voi_time_history if t >= recent_cutoff]
-            cum_voi = sum(recent_vals)
-            n_recent = max(1, len(recent_vals))
-            all_vals = [v for _, v in self.voi_time_history]
-            n_all = len(all_vals)
+            cum_voi = self._recent_time_sum
+            n_recent = max(1, len(self._recent_time_history))
+            n_all = len(self.voi_time_history)
+            sum_all = self._time_sum
+            sq_sum_all = self._time_sq_sum
         else:
-            cum_voi = sum(self.recent_30)
+            cum_voi = self._recent_30_sum
             n_recent = len(self.recent_30)
-            all_vals = list(self.voi_history)
             n_all = len(self.voi_history)
+            sum_all = self._count_sum
+            sq_sum_all = self._count_sq_sum
 
         scale = getattr(book, "notional_scale", 1.0)
         spread_factor = max(0.2, 1.0 - (book.spread_bps / 5.0))
 
-        # Standardize via rolling mean and standard deviation
+        # Standardize via O(1) rolling mean and standard deviation
         if n_all >= 15:
-            mean_v = sum(all_vals) / n_all
-            variance = sum((x - mean_v) ** 2 for x in all_vals) / n_all
+            mean_v = sum_all / n_all
+            variance = max(0.0, (sq_sum_all / n_all) - (mean_v * mean_v))
             std_v = math.sqrt(variance) if variance > 1e-6 else 1.0
 
             z_score = (cum_voi - n_recent * mean_v) / (std_v * math.sqrt(n_recent))

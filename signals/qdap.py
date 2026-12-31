@@ -8,7 +8,7 @@ queue exhaustion at the touch (P(Up|Q_b/Q_a >= 5.0) = 46.25% vs 8.21% Down, Expe
 import math
 from typing import Any, Dict, Optional
 
-from core.orderbook import OrderBook
+from core.orderbook import OrderBook, get_exp_weights
 from core.trade_stream import TradeManager
 from signals.base import BaseSignal, SignalResult
 
@@ -91,8 +91,13 @@ class QDAPSignal(BaseSignal):
 
         # 2. Multi-Tier Queue Pressure Gradient (top 3 levels)
         n_tiers = min(3, len(bids), len(asks))
-        q3_b = sum(bids[i].sz * math.exp(-self.decay_lambda * i) for i in range(n_tiers))
-        q3_a = sum(asks[i].sz * math.exp(-self.decay_lambda * i) for i in range(n_tiers))
+        weights_3 = get_exp_weights(self.decay_lambda, n_tiers)
+        q3_b = 0.0
+        q3_a = 0.0
+        for i in range(n_tiers):
+            w = weights_3[i]
+            q3_b += bids[i].sz * w
+            q3_a += asks[i].sz * w
         denom_q3 = q3_b + q3_a
         s_multi = (q3_b - q3_a) / max(denom_q3, 1e-8)
 

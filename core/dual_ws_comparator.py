@@ -20,6 +20,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+try:
+    import orjson
+    _json_loads = orjson.loads
+except ImportError:
+    _json_loads = json.loads
+
 
 @dataclass(frozen=True)
 class OrderState:
@@ -135,9 +141,9 @@ class DualWebSocketOrderComparator:
         if recv_time_s is None:
             recv_time_s = time.time()
 
-        if isinstance(raw_or_dict, str):
+        if isinstance(raw_or_dict, (str, bytes)):
             try:
-                msg = json.loads(raw_or_dict)
+                msg = _json_loads(raw_or_dict)
             except Exception:
                 return
         elif isinstance(raw_or_dict, dict):
